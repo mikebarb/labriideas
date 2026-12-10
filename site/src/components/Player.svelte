@@ -4,7 +4,7 @@
   import { 
     Play, Pause, SkipBack, SkipForward, RotateCcw, RotateCw, 
     Volume2, VolumeX, ListMusic, Minimize2, Maximize2
-  } from 'lucide-svelte';
+  } from '@lucide/svelte';
   import { 
     mobileView, desktopQueueOpen,
     trackList, currentTrackStore, statusStore,

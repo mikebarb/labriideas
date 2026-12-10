@@ -1,8 +1,8 @@
 <!-- src/components/TrackCard.svelte -->
 <script lang="ts">
   import { sanitizeKeywords, companionKeywords, hasTranscript, hasAbstract } from '../lib/dataUtils.js';
-  import { Download, Pencil, Play, Pause, Loader2, Plus } from 'lucide-svelte';
-  import { FileText, ScrollText } from 'lucide-svelte';
+  import { Download, Pencil, Play, Pause, LoaderCircle, Plus } from '@lucide/svelte';
+  import { FileText, ScrollText } from '@lucide/svelte';
   import { isAdmin as isAdminStore } from '../lib/appStatusStore';
 
   // Actions + download spinner come from the shared composable.
@@ -132,7 +132,7 @@
       aria-label={isPlaying ? 'Pause track' : 'Play track'}
     >
       {#if isLoading}
-        <Loader2 size={18} class="animate-spin" /> Loading
+        <LoaderCircle size={18} class="animate-spin" /> Loading
       {:else if isPlaying}
         <Pause size={18} fill="currentColor" /> Pause
       {:else}

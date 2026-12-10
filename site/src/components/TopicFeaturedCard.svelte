@@ -17,7 +17,7 @@
        - otherwise                       → fully functional
 -->
 <script lang="ts">
-  import { Play, Pause, Loader2, Plus, Download } from 'lucide-svelte';
+  import { Play, Pause, LoaderCircle, Plus, Download } from '@lucide/svelte';
   import { useTrackActions } from '../lib/useTrackActions.svelte.js';
   import { isTrackSwitching } from '../lib/transition.svelte.js';
   import { currentTrackStore, statusStore, trackList } from '../lib/playerStore.js';
@@ -84,7 +84,7 @@
         {#if isUnavailable}
           <Play size={14} />
         {:else if isLoading}
-          <Loader2 size={14} class="animate-spin" />
+          <LoaderCircle size={14} class="animate-spin" />
         {:else if isPlaying}
           <Pause size={14} fill="currentColor" />
         {:else}

@@ -1,7 +1,7 @@
 <!-- src/components/TopicsTree.svelte -->
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { ChevronDown, ChevronRight, Search, Maximize2, Minimize2 } from 'lucide-svelte';
+  import { ChevronDown, ChevronRight, Search, Maximize2, Minimize2 } from '@lucide/svelte';
   // CHANGED (Step B preview): build-time static import → reactive store.
   // Serves the deployed master normally; the admin's draft when logged
   // in — so the tree previews draft hierarchy changes live.

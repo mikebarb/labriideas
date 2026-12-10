@@ -3,7 +3,7 @@
   import { onMount } from 'svelte';
   import { getCachedCatalog } from '../lib/catalogStore.js';
   import { currentTrackStore, currentTimeStore, statusStore } from '../lib/playerStore.js';
-  import { ArrowLeft, Play, Pause, Loader2 } from 'lucide-svelte';
+  import { ArrowLeft, Play, Pause, LoaderCircle } from '@lucide/svelte';
 
   interface Props {
     apiBase: string;
@@ -167,7 +167,7 @@
 
   {#if isLoading}
     <div class="flex items-center gap-2 text-gray-500 italic">
-      <Loader2 size={18} class="animate-spin" /> Loading transcript…
+      <LoaderCircle size={18} class="animate-spin" /> Loading transcript…
     </div>
   {:else if errorMessage}
     <div class="border border-red-300 bg-red-50 text-red-800 rounded p-4">

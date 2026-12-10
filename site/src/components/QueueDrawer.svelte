@@ -1,6 +1,6 @@
 <!-- src/components/QueueDrawer.svelte -->
 <script lang="ts">
-  import { Play, Pause, X, Download, Music, GripVertical } from 'lucide-svelte';
+  import { Play, Pause, X, Download, Music, GripVertical } from '@lucide/svelte';
   import { 
     mobileView, desktopQueueOpen, 
     trackList, currentTrackStore, statusStore,

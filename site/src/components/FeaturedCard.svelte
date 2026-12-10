@@ -13,7 +13,7 @@
   ("same track → toggle") turns any play click into a pause.
 -->
 <script lang="ts">
-  import { Play, Pause, Loader2, Plus, Download } from 'lucide-svelte';
+  import { Play, Pause, LoaderCircle, Plus, Download } from '@lucide/svelte';
   import { useTrackActions } from '../lib/useTrackActions.svelte.js';
   import { isTrackSwitching } from '../lib/transition.svelte.js';
   import { currentTrackStore, statusStore, trackList } from '../lib/playerStore.js';
@@ -98,7 +98,7 @@
       aria-label={isPlaying ? 'Pause track' : 'Play track'}
     >
       {#if isLoading}
-        <Loader2 size={16} class="animate-spin" />
+        <LoaderCircle size={16} class="animate-spin" />
       {:else if isPlaying}
         <Pause size={16} fill="currentColor" />
       {:else}

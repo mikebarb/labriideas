@@ -1,5 +1,5 @@
 <script>
-  import { BookOpen, Star, ListMusic, Search } from 'lucide-svelte';
+  import { BookOpen, Star, ListMusic, Search } from '@lucide/svelte';
 </script>
 
 <div class="max-w-6xl mx-auto py-4 px-4">

@@ -1,7 +1,7 @@
 <!-- src/components/GenreTree.svelte -->
 <script lang="ts">
   import { onMount, untrack, tick } from 'svelte';
-  import { ChevronDown, ChevronRight, Search, Maximize2, Minimize2 } from 'lucide-svelte';
+  import { ChevronDown, ChevronRight, Search, Maximize2, Minimize2 } from '@lucide/svelte';
 
   // The genre tree is DERIVED DATA, not menu.json content — there is no
   // admin draft-preview machinery here (no menuDataStore, no isAdmin).
