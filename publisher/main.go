@@ -25,10 +25,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/joho/godotenv"
 
+	"github.com/mikebarb/labriideas-publisher/pkg/abstracts"
 	"github.com/mikebarb/labriideas-publisher/pkg/cache"
 	"github.com/mikebarb/labriideas-publisher/pkg/catalog"
+	"github.com/mikebarb/labriideas-publisher/pkg/metadata"
 	"github.com/mikebarb/labriideas-publisher/pkg/schema"
 	"github.com/mikebarb/labriideas-publisher/pkg/storage"
+	"github.com/mikebarb/labriideas-publisher/pkg/stt"
 )
 
 // Global storage and cache singletons
@@ -39,6 +42,13 @@ var catalogCache *cache.CatalogCache
 // read-modify-write lifecycle, used by the update, delete and upload
 // handlers (previously three near-identical copies lived inline).
 var catalogStore *catalog.Store
+
+// The abstract index is a derferred companion to the catalogue: same
+// lifecycle, same ETag revalidation, same RAM cache. A separate cache and
+// store keep the two files independent so an abstract update never
+// rewrites the larger catalogue cache.
+var abstractsCache *cache.CatalogCache
+var abstractsStore *abstracts.Store
 
 // Timestamp of the last successful menu.json commit — the baseline
 // deploy-status polling compares against, so a SUCCESSFUL OLD build
@@ -222,6 +232,16 @@ func main() {
 		maybeTriggerRegeneration(reason)
 	})
 
+	abstractsCache = cache.NewCatalogCache()
+	abstractsStore = abstracts.NewStore(storageClient, abstractsCache)
+	abstractsStore.SetOnMissing(func(reason string) {
+		// Reuse the regeneration pipeline: a full catalogue crawl ends
+		// with ReconcileAbstracts (Step 5d), so a missing index triggers
+		// the same self-healing path as a missing catalogue. The shared
+		// cooldown limits the cost of repeated requests.
+		maybeTriggerRegeneration(reason)
+	})
+
 	// Setup HTTP Routes
 	mux := http.NewServeMux()
 
@@ -230,6 +250,8 @@ func main() {
 	mux.HandleFunc("/api/download", corsMiddleware(downloadHandler))
 	mux.HandleFunc("/api/schema/menu", corsMiddleware(menuSchemaHandler))
 	mux.HandleFunc("/api/schema/catalog", corsMiddleware(catalogSchemaHandler))
+	mux.HandleFunc("/api/abstracts", corsMiddleware(abstractsHandler))
+	mux.HandleFunc("/api/transcript", corsMiddleware(transcriptHandler))
 
 	// --- Auth endpoints (must be reachable without a token) ---
 	mux.HandleFunc("/api/auth/login", corsMiddleware(loginHandler))
@@ -247,6 +269,8 @@ func main() {
 	mux.HandleFunc("/api/crawl-status", corsMiddleware(authMiddleware(crawlStatusHandler)))
 	mux.HandleFunc("/api/update-menu", corsMiddleware(authMiddleware(updateMenuHandler)))
 	mux.HandleFunc("/api/deploy-status", corsMiddleware(authMiddleware(deployStatusHandler)))
+	mux.HandleFunc("/api/upload-stt", corsMiddleware(authMiddleware(uploadSTTHandler)))
+	mux.HandleFunc("/api/delete-stt", corsMiddleware(authMiddleware(deleteSTTHandler)))
 
 	// BACKGROUND CACHE WARMUP
 	go func() {
@@ -290,6 +314,39 @@ func main() {
 		// 4. Update RAM Cache
 		catalogCache.Update(r2ETag, rawBytes)
 		log.Println("✅ Catalog cache warmed up successfully!")
+
+		// --- abstracts.json.gz warmup (companion to the catalogue) ---
+		//
+		// The abstract index is optional: lectures may exist before any
+		// transcript is published, and the index is created by the first
+		// successful ReconcileAbstracts run. A missing index is therefore
+		// NOT an error at boot; it is simply "no abstracts yet". It also
+		// cannot be repaired by a catalogue crawl alone, so we do not
+		// trigger regeneration here.
+		headA, err := storageClient.GetMetadata(ctx, "abstracts.json.gz")
+		if err != nil {
+			var nfA *types.NotFound
+			if errors.As(err, &nfA) {
+				log.Println("Abstracts index not yet published — nothing to warm")
+			} else {
+				log.Printf("Abstracts cache warmup failed (metadata): %v", err)
+			}
+			return
+		}
+		r2ETagA := *headA.ETag
+
+		rawA, err := storageClient.GetObjectBytes(ctx, "abstracts.json.gz")
+		if err != nil {
+			log.Printf("Abstracts cache warmup failed (download): %v", err)
+			return
+		}
+		if err := validateAbstractsBytes(rawA); err != nil {
+			log.Printf("Abstracts cache warmup failed (validation): %v", err)
+			abstractsCache.Clear()
+			return
+		}
+		abstractsCache.Update(r2ETagA, rawA)
+		log.Println("✅ Abstracts cache warmed up successfully!")
 	}()
 
 	// --- Statistics collector: periodic flush to R2, final flush on shutdown ---
@@ -722,6 +779,116 @@ func catalogHandler(w http.ResponseWriter, r *http.Request) {
 
 }
 
+// abstractsHandler streams abstracts.json.gz with ETag revalidation,
+// mirroring catalogHandler. The abstract index is derived and may not
+// exist yet on a fresh deployment (no transcript published): that is a
+// legitimate "no abstracts yet" state, not an error, so the handler
+// still returns 503 + Retry-After to give the regeneration chain a
+// chance to create the index instead of surfacing a scary error string
+// to the browser.
+func abstractsHandler(w http.ResponseWriter, r *http.Request) {
+	clientVersion := r.URL.Query().Get("version")
+	ctx := r.Context()
+
+	head, err := storageClient.GetMetadata(ctx, "abstracts.json.gz")
+	var nf *types.NotFound
+	if err != nil {
+		if errors.As(err, &nf) {
+			// Reuse the regeneration chain: catalogue crawl then
+			// ReconcileAbstracts (Step 5d). Until that completes, the
+			// browser sees 503 and retries, which is the same contract
+			// used for a missing catalogue.
+			maybeTriggerRegeneration("public abstracts request: abstracts index missing")
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, "Abstracts index is being regenerated; try again shortly", http.StatusServiceUnavailable)
+			return
+		}
+		log.Printf("Error heading abstracts: %v", err)
+		http.Error(w, "Failed to read abstracts", http.StatusInternalServerError)
+		return
+	}
+
+	r2ETag := *head.ETag
+	if clientVersion == r2ETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	cachedETag, cachedBytes := abstractsCache.Get()
+	if cachedETag != r2ETag || len(cachedBytes) == 0 {
+		freshBytes, err := storageClient.GetObjectBytes(ctx, "abstracts.json.gz")
+		if err != nil {
+			http.Error(w, "Failed to fetch abstracts from R2", http.StatusInternalServerError)
+			return
+		}
+		abstractsCache.Update(r2ETag, freshBytes)
+		cachedETag = r2ETag
+		cachedBytes = freshBytes
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("ETag", cachedETag)
+	w.Write(cachedBytes)
+}
+
+// transcriptHandler returns a short-lived signed URL for the slim
+// working file of a specific lecture. Public, but deliberately narrow:
+// only the companion slim object is ever signed for browser consumption.
+// The canonical pack (.stt.json.gz) and the two global indexes
+// (catalog.json.gz, abstracts.json.gz) are never signed through here.
+//
+// The query parameter is the exact MP3 filename so the caller can pass
+// the same identifier used everywhere else in the catalogue, rather than
+// having to remember the .slim.json.gz suffix or derive the stem
+// themselves. The suffix is added here.
+func transcriptHandler(w http.ResponseWriter, r *http.Request) {
+	filename := r.URL.Query().Get("file")
+	if filename == "" {
+		http.Error(w, "Missing 'file' query parameter", http.StatusBadRequest)
+		return
+	}
+
+	// Derive and validate the slim key from the exact MP3 filename. A
+	// filename that is not <stem>.mp3 cannot have a slim companion; the
+	// caller is told plainly rather than having a signed URL handed back
+	// for a key that will 404.
+	slimKey, err := stt.SlimKey(filename)
+	if err != nil {
+		http.Error(w, "Invalid filename", http.StatusBadRequest)
+		return
+	}
+
+	// HEAD before signing. This is the one place the pattern differs
+	// from downloadHandler, because a slim file can legitimately be
+	// absent when the catalogue has not caught up yet: an admin removed
+	// the transcript between the browser loading the catalogue and the
+	// user tapping the icon. Returning 404 here gives the browser a
+	// clear "transcript no longer available" instead of a signed URL
+	// that fails on fetch.
+	if _, err := storageClient.GetMetadata(r.Context(), slimKey); err != nil {
+		var nf *types.NotFound
+		if errors.As(err, &nf) {
+			http.Error(w, "No transcript available for this lecture", http.StatusNotFound)
+			return
+		}
+		log.Printf("Error heading slim %s: %v", slimKey, err)
+		http.Error(w, "Failed to check transcript availability", http.StatusInternalServerError)
+		return
+	}
+
+	url, err := storageClient.GetDownloadURL(r.Context(), slimKey, 5*time.Minute)
+	if err != nil {
+		http.Error(w, "Failed to generate signed URL", http.StatusInternalServerError)
+		log.Printf("Error signing transcript URL for %s: %v", filename, err)
+		return
+	}
+
+	stats.Record(Event{Kind: "transcript_view", File: filename, IP: clientIP(r)})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"url": url})
+}
+
 // catalogSchemaHandler serves the authoritative catalog schema: the full
 // field list, its writable/derived classification, and a checksum over a
 // canonical (sorted, deduplicated, newline-joined) form.
@@ -738,10 +905,11 @@ func catalogHandler(w http.ResponseWriter, r *http.Request) {
 func catalogSchemaHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"fields":   schema.CatalogSchema,
-		"writable": schema.CatalogSchemaWritable,
-		"derived":  schema.CatalogSchemaDerived,
-		"checksum": schema.Checksum(),
+		"fields":    schema.CatalogSchema,
+		"writable":  schema.CatalogSchemaWritable,
+		"derived":   schema.CatalogSchemaDerived,
+		"companion": schema.CatalogSchemaCompanion,
+		"checksum":  schema.Checksum(),
 	})
 }
 
@@ -752,6 +920,17 @@ func downloadHandler(w http.ResponseWriter, r *http.Request) {
 	fileName := r.URL.Query().Get("file")
 	if fileName == "" {
 		http.Error(w, "Missing 'file' query parameter", http.StatusBadRequest)
+		return
+	}
+
+	// Restrict to audio only. This endpoint is the general "get me an
+	// audio file" path; disguising it as a companion or index endpoint
+	// would break the deliberate separation between audio download and
+	// transcript fetch. Transcript slim files are served by
+	// /api/transcript, and the canonical pack and index files are never
+	// signed on any public route.
+	if !strings.HasSuffix(strings.ToLower(fileName), ".mp3") {
+		http.Error(w, "Only .mp3 files can be downloaded", http.StatusBadRequest)
 		return
 	}
 
@@ -934,7 +1113,22 @@ func updateMetadataHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "success"})
 }
 
-// deleteTrackHandler deletes a single track from R2 and hot‑patches catalog.json.gz.
+// deleteTrackHandler deletes a single lecture from R2 — the MP3, both
+// companion objects (if present), the catalogue entry, and the abstract
+// index entry — through the shared store, in that order.
+//
+// Order mirrors the publisher contract "R2 first, catalogue second":
+//
+//   1. Delete <stem>.mp3.                     (hard fail — nothing else runs)
+//   2. Delete <stem>.stt.json.gz.             (idempotent — missing is fine)
+//   3. Delete <stem>.slim.json.gz.            (idempotent — missing is fine)
+//   4. Remove the catalogue entry.
+//   5. Remove the abstract-index entry.
+//
+// Every step after 1 is reported as partial on failure rather than
+// returning 500, because the primary operation (the MP3) has succeeded.
+// The catalogue rebuild that bulk-delete triggers afterwards reconciles
+// any partial state, so a transient failure here is safe to retry.
 func deleteTrackHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -955,15 +1149,34 @@ func deleteTrackHandler(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	// 1. Delete the object from R2
-	err := storageClient.DeleteObject(ctx, req.Filename)
-	if err != nil {
+	// 1. Delete the object from R2. If this fails, nothing has changed
+	//    and the caller should retry — hard 500, not partial.
+	if err := storageClient.DeleteObject(ctx, req.Filename); err != nil {
 		log.Printf("Failed to delete %s from R2: %v", req.Filename, err)
 		http.Error(w, "Failed to delete from R2", http.StatusInternalServerError)
 		return
 	}
 
-	// 2. Hot-patch: remove the entry through the shared store.
+	// 2. Delete companion objects. R2 DeleteObject is idempotent: a
+	//    missing key is not an error. A track that never had a
+	//    transcript simply hits two no-ops here. The keys are derived
+	//    from the MP3 stem by stt.STTKey / stt.SlimKey using the same
+	//    rules as every other companion path, so this never guesses.
+	companionOK := true
+	if sttKey, err := stt.STTKey(req.Filename); err == nil {
+		if err := storageClient.DeleteObject(ctx, sttKey); err != nil {
+			log.Printf("[ADMIN] delete %s: companion %s delete failed: %v", req.Filename, sttKey, err)
+			companionOK = false
+		}
+	}
+	if slimKey, err := stt.SlimKey(req.Filename); err == nil {
+		if err := storageClient.DeleteObject(ctx, slimKey); err != nil {
+			log.Printf("[ADMIN] delete %s: companion %s delete failed: %v", req.Filename, slimKey, err)
+			companionOK = false
+		}
+	}
+
+	// 3. Hot-patch: remove the entry through the shared store.
 	found, err := catalogStore.RemoveTrack(ctx, req.Filename)
 	if err != nil {
 		detail := "R2 object deleted; catalog sync failed — automatic regeneration triggered"
@@ -986,6 +1199,38 @@ func deleteTrackHandler(w http.ResponseWriter, r *http.Request) {
 	if !found {
 		// Catalog already consistent — no entry, nothing to repair.
 		log.Printf("Deleted %s from R2; catalog had no matching entry", req.Filename)
+	}
+
+	// 4. Remove the abstract-index entry. Missing index is a no-op
+	//    (ApplyChanges treats ErrAbstractsMissing as "nothing to
+	//    remove"). A genuine failure is partial, not fatal — the
+	//    catalogue is already consistent, and the next regeneration's
+	//    ReconcileAbstracts sweep would clear the entry anyway. Doing
+	//    it here keeps the fast path fast.
+	if _, aerr := abstractsStore.ApplyChanges(ctx, nil, []string{req.Filename}); aerr != nil &&
+		!errors.Is(aerr, abstracts.ErrAbstractsMissing) {
+		log.Printf("[ADMIN] delete %s: abstract removal failed: %v", req.Filename, aerr)
+		maybeTriggerRegeneration("abstracts removal failed after delete: " + req.Filename)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "MP3 deleted and catalog cleaned; abstracts index update failed — regeneration will converge",
+		})
+		return
+	}
+
+	// 5. If companion deletion partially failed, report partial. The
+	//    catalog and abstract index are already correct; the only
+	//    leftover state is orphan objects in R2, which a console sweep
+	//    or a future bucket-level orphan tool can clean up.
+	if !companionOK {
+		log.Printf("[ADMIN] delete %s: some companion objects may remain in R2 (see log above)", req.Filename)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "MP3 deleted and catalog/index cleaned; some companion objects may remain in R2 — safe to reconcile later",
+		})
+		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1103,6 +1348,306 @@ func uploadTrackHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "success", "hash": r2Hash})
 }
 
+// uploadSTTHandler accepts one canonical stt-pack/1 file for an existing
+// MP3 and publishes the ledger of companion artefacts:
+//
+//   1. <stem>.stt.json.gz   (the canonical pack, compressed)
+//   2. <stem>.slim.json.gz  (the derived browser working file)
+//   3. MP3 R2 metadata      (four companion pointer fields)
+//   4. catalog.json.gz      (companion tier fields on the catalogue entry)
+//   5. abstracts.json.gz    (upsert of one abstract-index entry)
+//
+// Failure ordering matters: the canonical and slim objects are uploaded
+// before any metadata/catalogue/index write so a partial success can
+// always be repaired by re-running this endpoint (both R2 objects are
+// idempotent replacements at fixed keys). Steps 3 onward treat the
+// catalogue as the authoritative index, so the response reports partial
+// with a specific detail for every intermediate failure rather than
+// masking it as success.
+//
+// The endpoint reads the target MP3's current `audio-hash` from R2 and
+// hands it to stt.PrepareUpload so a proof-grounded pack/audio mismatch
+// is a hard reject rather than a silently-mispaired transcript.
+func uploadSTTHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx := r.Context()
+
+	// 1. Parse the multipart form. The canonical pack can be 1–2 MB
+	//    with tokens; 10 MB of headroom leaves room for a mid-sized
+	//    pack plus normal form overhead.
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		http.Error(w, "Error parsing form", http.StatusBadRequest)
+		return
+	}
+
+	file, header, err := r.FormFile("sttFile")
+	if err != nil {
+		http.Error(w, "Missing stt file (form field 'sttFile')", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	// 2. The target MP3 is named explicitly. It is not derived from the
+	//    uploaded filename: the pack's source.file is the authoritative
+	//    identity, and stt.PrepareUpload checks that the two match by
+	//    exact stem. Naming the target separately keeps that check
+	//    meaningful (a derived target would hide a misnamed upload).
+	targetMP3 := r.FormValue("filename")
+	if targetMP3 == "" {
+		http.Error(w, "Missing 'filename' form field", http.StatusBadRequest)
+		return
+	}
+
+	packBytes, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, "Error reading stt file", http.StatusInternalServerError)
+		return
+	}
+	if len(packBytes) == 0 {
+		http.Error(w, "Empty stt file", http.StatusBadRequest)
+		return
+	}
+
+	// 3. Confirm the target MP3 exists and capture its audio-hash. Both
+	//    are part of the hard-reject contract in stt.PrepareUpload.
+	head, err := storageClient.GetMetadata(ctx, targetMP3)
+	if err != nil {
+		var nf *types.NotFound
+		if errors.As(err, &nf) {
+			http.Error(w, "Target MP3 does not exist in R2 — upload the MP3 first", http.StatusNotFound)
+			return
+		}
+		log.Printf("[ADMIN] upload-stt: HEAD %s: %v", targetMP3, err)
+		http.Error(w, "Failed to check target MP3", http.StatusInternalServerError)
+		return
+	}
+	expectedAudioHash := ""
+	if head != nil && head.Metadata != nil {
+		expectedAudioHash = metadata.Decode(head.Metadata["audio-hash"])
+	}
+
+	// 4. Validate, hash, project. Any hard-reject rule (schema, stem,
+	//    audio-hash, empty transcript) returns a 400 with the exact
+	//    reason. Warnings (loop-flagged, stale abstract) come back
+	//    alongside a successful PrepareUpload and are surfaced in the
+	//    response body for the browser to display.
+	pc, err := stt.PrepareUpload(packBytes, targetMP3, expectedAudioHash)
+	if err != nil {
+		log.Printf("[ADMIN] upload-stt rejected %s (%s): %v", targetMP3, header.Filename, err)
+		http.Error(w, "Pack rejected: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// 5. Publish the canonical pack, then the slim file. If the slim
+	//    upload fails the canonical object is still in R2, but the
+	//    MP3 metadata and catalogue are untouched: the previous
+	//    published state remains the browser's source of truth until
+	//    the operator re-runs upload-stt. No regeneration is triggered,
+	//    because nothing that the browser reads has changed.
+	if err := storageClient.PutObjectBytes(ctx, pc.STTKey, pc.STTGz); err != nil {
+		log.Printf("[ADMIN] upload-stt ~ %s: PUT %s failed: %v", targetMP3, pc.STTKey, err)
+		http.Error(w, "Failed to upload canonical pack to R2", http.StatusInternalServerError)
+		return
+	}
+	if err := storageClient.PutObjectBytes(ctx, pc.SlimKey, pc.SlimGz); err != nil {
+		log.Printf("[ADMIN] upload-stt ~ %s: PUT %s failed (canonical already uploaded): %v", targetMP3, pc.SlimKey, err)
+		writeCompanionPartial(w, "canonical pack uploaded; slim file failed — re-run upload-stt to retry", pc)
+		return
+	}
+
+	// 6. Update the MP3's companion metadata (four fields in one
+	//    copy-over-self write). If this fails, the two R2 objects are
+	//    present but the catalogue is untouched: exactly the state
+	//    that a re-run of upload-stt repairs.
+	if err := storageClient.UpdateMetadata(ctx, targetMP3, pc.UpdateMetadataChanges()); err != nil {
+		log.Printf("[ADMIN] upload-stt ~ %s: UpdateMetadata failed (objects present): %v", targetMP3, err)
+		writeCompanionPartial(w, "R2 companion objects uploaded; MP3 metadata update failed — re-run upload-stt to retry", pc)
+		return
+	}
+
+	// 7. Patch the catalogue companion fields through the dedicated
+	//    companion path. PatchCompanion refuses non-companion fields,
+	//    so the writable tier is untouched.
+	cvals, cdels := pc.CatalogPatch()
+	found, err := catalogStore.PatchCompanion(ctx, targetMP3, cvals, cdels)
+	if err != nil {
+		log.Printf("[ADMIN] upload-stt ~ %s: PatchCompanion failed: %v", targetMP3, err)
+		if !errors.Is(err, catalog.ErrCatalogMissing) {
+			maybeTriggerRegeneration("upload-stt: catalog patch failed for " + targetMP3)
+		}
+		writeCompanionPartial(w, "MP3 metadata updated; catalog patch failed — regeneration will converge", pc)
+		return
+	}
+	if !found {
+		log.Printf("[ADMIN] upload-stt ~ %s: catalog has no entry for track", targetMP3)
+		maybeTriggerRegeneration("upload-stt: catalog entry missing for " + targetMP3)
+		writeCompanionPartial(w, "MP3 metadata updated; catalog has no entry — regeneration will create it", pc)
+		return
+	}
+
+	// 8. Patch the abstract index. A package-present abstract becomes an
+	//    upsert; the absence of an abstract in the new pack becomes an
+	//    explicit remove so a superseded entry cannot outlive the pack
+	//    that no longer carries it.
+	var absUpserts []abstracts.Entry
+	var absRemoves []string
+	if pc.AbstractHash != "" {
+		absUpserts = append(absUpserts, abstracts.Entry{
+			Filename:     targetMP3,
+			Abstract:     pc.Slim.Abstract,
+			AbstractHash: pc.AbstractHash,
+		})
+	} else {
+		absRemoves = append(absRemoves, targetMP3)
+	}
+	if _, aerr := abstractsStore.ApplyChanges(ctx, absUpserts, absRemoves); aerr != nil {
+		log.Printf("[ADMIN] upload-stt ~ %s: abstracts patch failed: %v", targetMP3, aerr)
+		if !errors.Is(aerr, abstracts.ErrAbstractsMissing) {
+			maybeTriggerRegeneration("upload-stt: abstracts patch failed for " + targetMP3)
+		}
+		writeCompanionPartial(w, "companion published; abstracts index update failed — regeneration will converge", pc)
+		return
+	}
+
+	// 9. Full success.
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":        "success",
+		"stt-hash":      pc.STTHash,
+		"slim-hash":     pc.SlimHash,
+		"abstract-hash": pc.AbstractHash,
+		"reviewed":      pc.Reviewed,
+		"blocks":        len(pc.Slim.Blocks),
+		"warnings":      pc.Warnings,
+	})
+}
+
+// deleteSTTHandler removes only the STT material for an existing track.
+// The MP3 and its descriptive metadata are untouched; the track remains
+// a lecture with no transcript. This is the counterpart to upload-stt
+// for an administrator who wants to withdraw a transcript without
+// losing the recording.
+//
+// Ordering:
+//
+//   1. Delete <stem>.stt.json.gz and <stem>.slim.json.gz. R2 DeleteObject
+//      is idempotent, so a missing companion is not a failure.
+//   2. Clear the four companion fields on the MP3's R2 metadata
+//      (empty-means-delete per UpdateMetadata's contract).
+//   3. Clear the four companion fields on the catalogue entry.
+//   4. Remove the abstract-index entry.
+//
+// Any failure after step 1 is partial: the R2 objects are gone, so the
+// browser's own catalogue check on slim-hash will fail, but a full crawl
+// reconciles the metadata and indexes in one pass.
+func deleteSTTHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Filename string `json:"filename"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if req.Filename == "" {
+		http.Error(w, "Filename is required", http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+
+	sttKey, err := stt.STTKey(req.Filename)
+	if err != nil {
+		http.Error(w, "Invalid filename", http.StatusBadRequest)
+		return
+	}
+	slimKey, err := stt.SlimKey(req.Filename)
+	if err != nil {
+		http.Error(w, "Invalid filename", http.StatusBadRequest)
+		return
+	}
+
+	// Confirm the MP3 exists. Deleting STT for a track that is not in R2
+	// is almost certainly a mistake, and a clean 404 here is more useful
+	// than a silent success.
+	if _, err := storageClient.GetMetadata(ctx, req.Filename); err != nil {
+		var nf *types.NotFound
+		if errors.As(err, &nf) {
+			http.Error(w, "Target MP3 does not exist in R2", http.StatusNotFound)
+			return
+		}
+		log.Printf("[ADMIN] delete-stt: HEAD %s: %v", req.Filename, err)
+		http.Error(w, "Failed to check target MP3", http.StatusInternalServerError)
+		return
+	}
+
+	// 1. Delete companion objects (idempotent).
+	companionOK := true
+	if err := storageClient.DeleteObject(ctx, sttKey); err != nil {
+		log.Printf("[ADMIN] delete-stt ~ %s: DELETE %s failed: %v", req.Filename, sttKey, err)
+		companionOK = false
+	}
+	if err := storageClient.DeleteObject(ctx, slimKey); err != nil {
+		log.Printf("[ADMIN] delete-stt ~ %s: DELETE %s failed: %v", req.Filename, slimKey, err)
+		companionOK = false
+	}
+
+	// 2. Clear companion metadata on the MP3.
+	if err := storageClient.UpdateMetadata(ctx, req.Filename, stt.ClearCompanionMetadataChanges()); err != nil {
+		log.Printf("[ADMIN] delete-stt ~ %s: UpdateMetadata clear failed: %v", req.Filename, err)
+		maybeTriggerRegeneration("delete-stt: metadata clear failed for " + req.Filename)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "companion objects deleted; MP3 metadata clear failed — regeneration will converge",
+		})
+		return
+	}
+
+	// 3. Clear catalogue companion fields.
+	if _, err := catalogStore.PatchCompanion(ctx, req.Filename, nil, stt.ClearCompanionCatalogDeletes()); err != nil {
+		log.Printf("[ADMIN] delete-stt ~ %s: PatchCompanion clear failed: %v", req.Filename, err)
+		if !errors.Is(err, catalog.ErrCatalogMissing) {
+			maybeTriggerRegeneration("delete-stt: catalog clear failed for " + req.Filename)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "companion objects deleted; catalog clear failed — regeneration will converge",
+		})
+		return
+	}
+
+	// 4. Remove the abstract-index entry.
+	if _, aerr := abstractsStore.ApplyChanges(ctx, nil, []string{req.Filename}); aerr != nil && !errors.Is(aerr, abstracts.ErrAbstractsMissing) {
+		log.Printf("[ADMIN] delete-stt ~ %s: abstract removal failed: %v", req.Filename, aerr)
+		maybeTriggerRegeneration("delete-stt: abstract removal failed for " + req.Filename)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "catalog cleared; abstracts index update failed — regeneration will converge",
+		})
+		return
+	}
+
+	if !companionOK {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{
+			"status": "partial",
+			"detail": "metadata and catalog cleared; some companion objects may remain in R2 — safe to reconcile later",
+		})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "success"})
+}
+
 func getSignedUploadURLHandler(w http.ResponseWriter, r *http.Request) {
 	filename := r.URL.Query().Get("filename")
 	if filename == "" {
@@ -1121,81 +1666,97 @@ func getSignedUploadURLHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"url": url})
 }
 
-// startCrawlWorker is the background Goroutine that does the heavy lifting
+// startCrawlWorker is the background Goroutine that does the heavy lifting.
+//
+// Concurrency contract (this replaces the earlier defer-close pattern):
+//
+//   - The progress channel feeds a listener goroutine. Every progress
+//     message is applied to the job registry from the LISTENER, never
+//     from this function — the single-writer rule keeps concurrent
+//     updates from clobbering each other.
+//   - The terminal write is performed by finish(), which closes the
+//     channel, WAITS for the listener to drain, and only then writes
+//     the terminal status/progress/message. Without that wait, a
+//     buffered progress message arriving after the completion write
+//     would overwrite it — which is exactly what happened when
+//     reconcileAbstracts began sending its final message immediately
+//     before returning.
+//   - finish() is called exactly once per return path.
 func startCrawlWorker(jobID string) {
-	// 1. Setup the progress channel
-	progressChan := make(chan storage.CrawlProgress, 10) // Buffered channel
+	progressChan := make(chan storage.CrawlProgress, 10)
 
-	// 2. Goroutine to listen to progress and update the registry
+	listenerDone := make(chan struct{})
 	go func() {
+		defer close(listenerDone)
 		for progress := range progressChan {
 			job, _ := jobRegistry.Load(jobID)
-			j := job.(*CrawlJob)
-
+			j, ok := job.(*CrawlJob)
+			if !ok {
+				continue
+			}
 			j.Progress = progress.Percent
 			j.Message = progress.Message
-
-			// Save updated job back to registry
 			jobRegistry.Store(jobID, j)
 		}
 	}()
 
-	// 3. Execute the actual crawl
-	catalogData, err := storageClient.CrawlCatalog(context.Background(), progressChan)
-	close(progressChan) // Signal the listener to stop
-
-	// 4. Handle Completion / Failure
-	job, _ := jobRegistry.Load(jobID)
-	j := job.(*CrawlJob)
-
-	if err != nil {
-		j.Status = "failed"
-		j.Message = err.Error()
-	} else {
-		// ==========================================
-		// NEW: Compress and Upload to R2
-		// ==========================================
-		j.Message = "Compressing catalog..."
-		jobRegistry.Store(jobID, j)
-
-		jsonData, err := json.MarshalIndent(catalogData, "", "  ")
-		if err != nil {
-			j.Status = "failed"
-			j.Message = "Failed to marshal JSON"
-			jobRegistry.Store(jobID, j)
+	// finish is the ONLY writer of the terminal job state.
+	finish := func(status, message string, progress int) {
+		close(progressChan)
+		<-listenerDone
+		job, _ := jobRegistry.Load(jobID)
+		j, ok := job.(*CrawlJob)
+		if !ok {
 			return
 		}
-
-		var buf bytes.Buffer
-		gzWriter := gzip.NewWriter(&buf)
-		gzWriter.Name = "catalog.json"
-		gzWriter.Write(jsonData)
-		gzWriter.Close()
-		gzBytes := buf.Bytes()
-
-		j.Message = "Uploading catalog to R2..."
+		j.Status = status
+		j.Progress = progress
+		j.Message = message
 		jobRegistry.Store(jobID, j)
-
-		err = storageClient.PutObjectBytes(context.Background(), "catalog.json.gz", gzBytes)
-		if err != nil {
-			j.Status = "failed"
-			j.Message = "Failed to upload catalog to R2"
-			jobRegistry.Store(jobID, j)
-			return
-		}
-
-		// ==========================================
-		// SUCCESS: Clear cache and finalize
-		// ==========================================
-		catalogCache.Clear() // Force the server to download the new one on next request
-
-		j.Status = "completed"
-		j.Progress = 100
-		j.Message = "Catalog updated successfully."
-
 	}
 
-	jobRegistry.Store(jobID, j)
+	catalogData, err := storageClient.CrawlCatalog(context.Background(), progressChan)
+	if err != nil {
+		finish("failed", err.Error(), 0)
+		return
+	}
+
+	// Marshal and compress the catalog. Sent through the channel so the
+	// listener (not this goroutine) is the only writer of progress.
+	sendProgress(progressChan, 95, "Compressing catalog...")
+
+	jsonData, err := json.MarshalIndent(catalogData, "", "  ")
+	if err != nil {
+		finish("failed", "Failed to marshal JSON", 0)
+		return
+	}
+
+	var buf bytes.Buffer
+	gzWriter := gzip.NewWriter(&buf)
+	gzWriter.Name = "catalog.json"
+	gzWriter.Write(jsonData)
+	gzWriter.Close()
+	gzBytes := buf.Bytes()
+
+	sendProgress(progressChan, 96, "Uploading catalog to R2...")
+
+	if err := storageClient.PutObjectBytes(context.Background(), "catalog.json.gz", gzBytes); err != nil {
+		finish("failed", "Failed to upload catalog to R2", 0)
+		return
+	}
+
+	catalogCache.Clear()
+
+	if recErr := reconcileAbstracts(context.Background(), progressChan); recErr != nil {
+		log.Printf("[crawl %s] abstracts reconciliation failed: %v", jobID, recErr)
+		finish("completed",
+			"Catalogue updated; abstracts reconciliation failed — will retry on next crawl",
+			100)
+		return
+	}
+
+	abstractsCache.Clear()
+	finish("completed", "Catalogue and abstracts index updated successfully.", 100)
 }
 
 // 1. Trigger the Crawl
@@ -1265,6 +1826,304 @@ func validateCatalogBytes(rawBytes []byte) error {
 	if _, ok := data["tracks"]; !ok {
 		return fmt.Errorf("catalog has no tracks array")
 	}
+	return nil
+}
+
+// validateAbstractsBytes checks that a compressed payload is a valid
+// gzip stream containing a JSON document with an "abstracts" array.
+// Mirrors validateCatalogBytes so the warmup can reject a corrupt or
+// truncated index at boot instead of caching bytes that will fail on
+// first use.
+func validateAbstractsBytes(rawBytes []byte) error {
+	gz, err := gzip.NewReader(bytes.NewReader(rawBytes))
+	if err != nil {
+		return fmt.Errorf("abstracts gunzip failed: %w", err)
+	}
+	defer gz.Close()
+	jsonBytes, err := io.ReadAll(gz)
+	if err != nil {
+		return fmt.Errorf("abstracts read after gunzip failed: %w", err)
+	}
+	var data map[string]interface{}
+	if err := json.Unmarshal(jsonBytes, &data); err != nil {
+		return fmt.Errorf("abstracts unmarshal failed: %w", err)
+	}
+	if _, ok := data["abstracts"]; !ok {
+		return fmt.Errorf("abstracts has no abstracts array")
+	}
+	return nil
+}
+
+// writeCompanionPartial writes a partial-success response for a companion
+// publication step. It always includes the four hashes and any warnings
+// so the administrator can correlate the state in R2 with the response
+// even when no catalogue or abstract-index entry was written yet.
+func writeCompanionPartial(w http.ResponseWriter, detail string, pc *stt.PreparedCompanion) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status":        "partial",
+		"detail":        detail,
+		"stt-hash":      pc.STTHash,
+		"slim-hash":     pc.SlimHash,
+		"abstract-hash": pc.AbstractHash,
+		"reviewed":      pc.Reviewed,
+		"warnings":      pc.Warnings,
+	})
+}
+
+// sendProgress safely pushes a crawl progress update so main.go can
+// report abstracts-stage progress through the same channel the crawl
+// listener is already consuming. Mirrors storage.Client's method of the
+// same name; defined here because main.go has no access to it.
+func sendProgress(ch chan<- storage.CrawlProgress, pct int, msg string) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- storage.CrawlProgress{Percent: pct, Message: msg}:
+	default:
+	}
+}
+
+// healCompanionFromPack rebuilds the slim working file from the canonical
+// pack that is already in R2. The canonical object is never re-uploaded
+// during healing: it is the authority, and re-uploading it would risk
+// silently overwriting the source that produced the original pack.
+//
+// PrepareUpload re-applies the audio-hash and stem hard gates, so a pack
+// that has been replaced with one for a different recording is rejected
+// rather than paired with the wrong lecture.
+func healCompanionFromPack(ctx context.Context, targetMP3, expectedAudioHash string) (*stt.PreparedCompanion, error) {
+	sttKey, err := stt.STTKey(targetMP3)
+	if err != nil {
+		return nil, fmt.Errorf("derive canonical key: %w", err)
+	}
+	gzBytes, err := storageClient.GetObjectBytes(ctx, sttKey)
+	if err != nil {
+		return nil, fmt.Errorf("GET %s: %w", sttKey, err)
+	}
+	rawPack, err := stt.DecompressJSON(gzBytes)
+	if err != nil {
+		return nil, fmt.Errorf("decompress %s: %w", sttKey, err)
+	}
+	pc, err := stt.PrepareUpload(rawPack, targetMP3, expectedAudioHash)
+	if err != nil {
+		return nil, fmt.Errorf("prepare from %s: %w", sttKey, err)
+	}
+	// Only the slim is written: the canonical pack is already in R2 and
+	// remains the authoritative record.
+	if err := storageClient.PutObjectBytes(ctx, pc.SlimKey, pc.SlimGz); err != nil {
+		return nil, fmt.Errorf("PUT %s: %w", pc.SlimKey, err)
+	}
+	return pc, nil
+}
+
+// reconcileAbstracts is the post-crawl stage that brings abstracts.json.gz
+// into agreement with the freshly rebuilt catalogue, self-healing any slim
+// file that is missing, corrupt, or no longer matches its catalogue hashes.
+//
+// Design properties:
+//
+//  1. Runs AFTER CrawlCatalog, not interleaved: the abstract index is
+//     derived FROM the catalogue, so it can never reference a track the
+//     catalogue does not advertise.
+//  2. Fast path is free: a track whose index entry already matches the
+//     catalogue's abstract-hash is a pure in-memory comparison. On a
+//     normal rebuild where nothing changed, zero slim downloads occur.
+//  3. Self-healing is contained to tracks whose slim cannot be verified:
+//     one damaged companion does not stall the whole rebuild. The
+//     canonical pack is the recovery source, so self-healing cannot
+//     invent content — it only rebuilds derived bytes.
+//  4. Convergence writes happen at most once each, deferred to the end
+//     of the walk: one abstracts ApplyChanges covers every upsert and
+//     every removal in the same load/save cycle.
+func reconcileAbstracts(ctx context.Context, progressChan chan<- storage.CrawlProgress) error {
+	sendProgress(progressChan, 91, "Reconciling abstracts index...")
+
+	// 1. Read the catalogue (freshly written, so the RAM cache is current).
+	data, _, err := catalogStore.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("load catalog: %w", err)
+	}
+	tracks, ok := data["tracks"].([]interface{})
+	if !ok {
+		return errors.New("catalog has no tracks array")
+	}
+
+	// 2. Read the current abstract index, or start from empty. A missing
+	//    index is a valid first-run state (fresh bucket, first transcript
+	//    just published); ApplyChanges treats the eventual write as a
+	//    create rather than an update.
+	var idx *abstracts.Index
+
+	// Trigger-suppressing load: a missing index is a legitimate
+	// "first run, no abstracts published yet" state and MUST NOT fire
+	// the onMissing hook. This function IS the repair; firing the
+	// repair trigger from inside the repair spawned a redundant full
+	// crawl on every reconcile after the index was deleted (measured:
+	// 2 fires per first-post-deletion crawl).
+	idx, _, err = abstractsStore.LoadIndexNoTrigger(ctx)
+	if err != nil {
+		if errors.Is(err, abstracts.ErrAbstractsMissing) {
+			idx = &abstracts.Index{
+				Release:   "rebuilt-" + time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+				Abstracts: []abstracts.Entry{},
+			}
+		} else {
+			return fmt.Errorf("load abstracts index: %w", err)
+		}
+	}
+
+	existing := make(map[string]abstracts.Entry, len(idx.Abstracts))
+	for _, e := range idx.Abstracts {
+		existing[e.Filename] = e
+	}
+
+	// stateByFilename records, for every catalogue track, the abstract-hash
+	// the catalogue claims. The leftover sweep at step 4 uses it to decide
+	// filename by filename whether an index entry should be preserved,
+	// overwritten, or removed — without a second pass over the tracks.
+	type trackState struct{ abstractHash string }
+	stateByFilename := make(map[string]trackState, len(tracks))
+
+	// 3. Walk the catalogue.
+	var upserts []abstracts.Entry
+	catalogCompanionPatches := map[string]catalog.TrackPatch{}
+	mp3MetadataChanges := map[string]map[string]string{}
+
+	for _, t := range tracks {
+		m, ok := t.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		fn := catalog.NormaliseValue(m["filename"])
+		if fn == "" {
+			continue
+		}
+		absHash := catalog.NormaliseValue(m["abstract-hash"])
+		sttHash := catalog.NormaliseValue(m["stt-hash"])
+		slimHash := catalog.NormaliseValue(m["slim-hash"])
+		reviewedStr := catalog.NormaliseValue(m["stt-reviewed"])
+		audioHash := catalog.NormaliseValue(m["audio-hash"])
+		stateByFilename[fn] = trackState{abstractHash: absHash}
+
+		// No abstract in the catalogue: the leftover sweep removes any
+		// stale entry from the index.
+		if absHash == "" {
+			continue
+		}
+
+		// Fast path: index already carries the current abstract.
+		if prev, ok := existing[fn]; ok && prev.AbstractHash == absHash {
+			continue
+		}
+
+		// Slow path: about to fetch the slim file. Either the index is
+		// missing this entry, or its hash disagrees with the catalogue.
+		slimKey, kerr := stt.SlimKey(fn)
+		if kerr != nil {
+			log.Printf("[reconcile] %s: invalid filename stem: %v", fn, kerr)
+			continue
+		}
+
+		slimGz, gerr := storageClient.GetObjectBytes(ctx, slimKey)
+		if gerr == nil {
+			s, verr := stt.DecodeAndVerifySlim(slimGz, slimHash, sttHash, absHash)
+			if verr == nil {
+				upserts = append(upserts, abstracts.Entry{
+					Filename:     fn,
+					Abstract:     s.Abstract,
+					AbstractHash: s.AbstractSHA256,
+				})
+				continue
+			}
+			log.Printf("[reconcile] %s: slim verification failed (%v); attempting self-heal from canonical pack", fn, verr)
+		} else {
+			var nf *types.NotFound
+			if errors.As(gerr, &nf) {
+				log.Printf("[reconcile] %s: slim missing; attempting self-heal from canonical pack", fn)
+			} else {
+				log.Printf("[reconcile] %s: GET %s failed: %v", fn, slimKey, gerr)
+			}
+		}
+
+		// Self-heal from the authoritative canonical pack.
+		pc, hErr := healCompanionFromPack(ctx, fn, audioHash)
+		if hErr != nil {
+			log.Printf("[reconcile] %s: self-heal failed: %v — omitting from abstract index", fn, hErr)
+			continue
+		}
+		if pc.AbstractHash != "" {
+			upserts = append(upserts, abstracts.Entry{
+				Filename:     fn,
+				Abstract:     pc.Slim.Abstract,
+				AbstractHash: pc.AbstractHash,
+			})
+		}
+
+		// Divergence check: if the healed companion disagrees with what
+		// the catalogue currently claims, converge both the catalogue and
+		// the MP3 metadata. This happens when a pack was replaced outside
+		// the publication path (a direct R2 PUT); the pack in R2 is the
+		// authority, so divergence is repaired toward the pack.
+		if pc.STTHash != sttHash || pc.SlimHash != slimHash ||
+			pc.AbstractHash != absHash || pc.ReviewedString() != reviewedStr {
+			log.Printf("[reconcile] %s: catalogue stale after self-heal; converging towards the pack in R2", fn)
+			cv, cd := pc.CatalogPatch()
+			catalogCompanionPatches[fn] = catalog.TrackPatch{
+				CompanionValues:  cv,
+				CompanionDeletes: cd,
+			}
+			mp3MetadataChanges[fn] = pc.UpdateMetadataChanges()
+		}
+	}
+
+	// 4. Leftover sweep: remove index entries whose track has been deleted
+	//    from the catalogue OR whose abstract-hash is now empty. An entry
+	//    whose hash merely changed is overwritten by the upsert above and
+	//    needs no explicit removal.
+	var removes []string
+	for _, e := range idx.Abstracts {
+		st, present := stateByFilename[e.Filename]
+		if !present {
+			removes = append(removes, e.Filename)
+			continue
+		}
+		if st.abstractHash == "" {
+			removes = append(removes, e.Filename)
+		}
+	}
+
+	// 5. Convergence writes. Each R2 mutation happens at most once and
+	//    only when there is something to change.
+	for fn, changes := range mp3MetadataChanges {
+		if err := storageClient.UpdateMetadata(ctx, fn, changes); err != nil {
+			log.Printf("[reconcile] %s: metadata convergence update failed: %v", fn, err)
+		}
+	}
+	if len(catalogCompanionPatches) > 0 {
+		if _, err := catalogStore.ApplyChanges(ctx, catalogCompanionPatches, nil); err != nil {
+			log.Printf("[reconcile] catalogue companion patch failed: %v", err)
+		}
+	}
+
+	sendProgress(progressChan, 97, fmt.Sprintf("Writing abstracts index (upserts=%d removals=%d)...", len(upserts), len(removes)))
+
+	// Merge from the caller-held snapshot rather than re-loading. The
+	// index may not exist yet; `idx` starts as an empty Index in that
+	// case, so mergeIndex produces the correct new set either way.
+	report, err := abstractsStore.MergeAndSave(ctx, idx, upserts, removes)
+	if err != nil {
+		return fmt.Errorf("write abstracts index: %w", err)
+	}
+	if report.Upserted == 0 && report.Removed == 0 {
+		log.Printf("[reconcile] abstracts index up to date (no changes)")
+	} else {
+		log.Printf("[reconcile] abstracts index updated: %d upserted, %d removed",
+			report.Upserted, report.Removed)
+	}
+
+	sendProgress(progressChan, 99, "Abstracts index up to date.")
 	return nil
 }
 

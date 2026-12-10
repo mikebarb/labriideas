@@ -1,7 +1,7 @@
 // src/lib/searchEngine.ts
 import Fuse from 'fuse.js';
 import type { Track, SearchParams } from './types';
-import { sanitizeKeywords } from './dataUtils.js';
+import { sanitizeKeywords, searchKeywords } from './dataUtils.js';
 import { rankedSearch } from './rankedEngine.js';
 
 // ===== V3 Types (NEW) =====
@@ -13,6 +13,14 @@ export interface MultiSearchParams {
   speakers: string[];
   categories: string[];
   keywords: string[];
+   /**
+   * When true, the published abstract participates in matching.
+   *
+   * Off by default: an abstract is 1,500-2,500 characters of prose, so
+   * including it by default would make common words match almost every
+   * transcribed lecture and dilute the ranking.
+   */
+  includeAbstract: boolean;
 }
 
 // ===== URL Parsing =====
@@ -29,7 +37,8 @@ export function createSearchParamsFromUrl(): SearchParams {
     speaker: (params.get('speaker') || '').trim(),
     category: (params.get('category') || '').trim(),
     keywords: parseKeywords(params.get('keywords')),
-    isFuzzy: params.get('fuzzy') === 'true'
+    isFuzzy: params.get('fuzzy') === 'true',
+    includeAbstract: params.get('abs') === '1'
   };
 }
 
@@ -47,7 +56,8 @@ export function emptySearchParams(): SearchParams {
     speaker: '',
     category: '',
     keywords: [],
-    isFuzzy: false
+    isFuzzy: false,
+     includeAbstract: false
   };
 }
 
@@ -153,6 +163,7 @@ export function writeSearchParamsToUrl(params: SearchParams): void {
   if (params.category) urlParams.set('category', params.category);
   if (params.keywords.length > 0) urlParams.set('keywords', params.keywords.join(','));
   if (params.isFuzzy) urlParams.set('fuzzy', 'true');
+  if (params.includeAbstract) urlParams.set('abs', '1');
 
   const queryString = urlParams.toString();
   const newUrl = queryString 
@@ -168,46 +179,51 @@ export function writeSearchParamsToUrl(params: SearchParams): void {
  * Private helper that applies the multi-value constraints (speakers,
  * categories, keywords) to a track list. Used by both filterTracksMulti
  * and getNarrowedPool so the two stay in sync.
- * 
- * If params has a dimension with an empty array, that dimension is 
+ *
+ * If params has a dimension with an empty array, that dimension is
  * treated as "no constraint" (i.e. matches everything).
  */
 function _applyConstraints(tracks: Track[], params: MultiSearchParams): Track[] {
   const q = params.query.trim().toLowerCase();
-  
+
   return tracks.filter(track => {
     // Speaker
-    const sMatch = params.speakers.length === 0 || 
+    const sMatch = params.speakers.length === 0 ||
                    params.speakers.includes(track.speaker || '');
-    
+
     // Category
-    const trackCats = Array.isArray(track.category) 
-      ? track.category 
+    const trackCats = Array.isArray(track.category)
+      ? track.category
       : (track.category ? [track.category] : []);
-    const cMatch = params.categories.length === 0 || 
+    const cMatch = params.categories.length === 0 ||
                    trackCats.some(c => params.categories.includes(c));
-    
+
     // Keyword
-    const trackKws = sanitizeKeywords(track.keywords);
-    const kMatch = params.keywords.length === 0 || 
+    //
+    // searchKeywords() = the track's own keywords PLUS the synthesized
+    // companion markers ('transcribed', 'abstract'). Using it here means
+    // the keyword filter can select "every lecture with a transcript"
+    // without those words ever being stored in R2 metadata.
+    const trackKws = searchKeywords(track);
+    const kMatch = params.keywords.length === 0 ||
                    params.keywords.some(kw => trackKws.some(tk => tk.includes(kw.toLowerCase())));
-    
-    // Query (NEW): substring across title, filename, speaker, category, keywords
+
+    // Query (substring across title, filename, speaker, category, keywords)
     const qMatch = q === '' || (() => {
       const haystack = [
         track.title || '',
         track.filename || '',
         track.speaker || '',
         ...trackCats,
-        ...trackKws
+        ...trackKws,
+        ...(params.includeAbstract ? [track.abstract || ''] : [])
       ].join(' ').toLowerCase();
       return haystack.includes(q);
     })();
-    
+
     return sMatch && cMatch && kMatch && qMatch;
   });
 }
-
 
 /**
  * V3 main filter pipeline.
@@ -216,13 +232,15 @@ function _applyConstraints(tracks: Track[], params: MultiSearchParams): Track[] 
  * - Otherwise, sorts alphabetically.
  */
 export function filterTracksMulti(
-  tracks: Track[], 
+  tracks: Track[],
   params: MultiSearchParams
 ): Track[] {
   const filtered = _applyConstraints(tracks, params);
-  
+
   if (params.query.trim()) {
-    return rankedSearch(filtered, params.query);
+    return rankedSearch(filtered, params.query, {
+      includeAbstract: params.includeAbstract,
+    });
   }
   return sortTracksAlphabetically(filtered);
 }
@@ -247,7 +265,8 @@ export function getNarrowedPool(
     query: params.query,
     speakers: dimension === 'speakers' ? [] : params.speakers,
     categories: dimension === 'categories' ? [] : params.categories,
-    keywords: dimension === 'keywords' ? [] : params.keywords
+    keywords: dimension === 'keywords' ? [] : params.keywords,
+     includeAbstract: params.includeAbstract
   };
   
   // Find tracks that pass the OTHER constraints
@@ -264,7 +283,10 @@ export function getNarrowedPool(
         : (t.category ? [t.category] : []);
       cats.forEach((c: string) => set.add(c));
     } else if (dimension === 'keywords') {
-      sanitizeKeywords(t.keywords).forEach((k: string) => set.add(k));
+      // searchKeywords() includes the synthesized companion markers, so
+      // 'transcribed' and 'abstract' appear in the keyword popover
+      // whenever at least one track has a transcript or an abstract.
+      searchKeywords(t).forEach((k: string) => set.add(k));
     }
   });
   

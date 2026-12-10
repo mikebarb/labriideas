@@ -13,12 +13,30 @@
   let catalog = $state({ tracks: [] });
   let isCatalogLoading = $state(true);
 
-  let fileInput; // Reference to the HTML file input
+  // Machine-managed companion fields present on catalogue tracks.
+  // Never authored by admins on upload (written exclusively by /api/upload-stt).
+  const COMPANION_FIELDS = ['stt-hash', 'slim-hash', 'abstract-hash', 'stt-reviewed', 'abstract'];
 
-  let selectedFile = $state(null);
+  let fileInput;        // Main multi-file input (.mp3 and/or .stt.json)
+  let partnerFileInput; // Secondary input for attaching the missing partner file
+
+  let selectedFile = $state(null);    // Selected .mp3 File (if any)
+  let selectedSTTFile = $state(null); // Selected .stt.json File (if any)
   let fileAudioHash = $state("");
   let isCalculatingHash = $state(false);
   let duplicateWarning = $state("");
+
+  // Pairing state resolved by applyFileSelection():
+  //   'none'          → nothing selected
+  //   'mp3-only'      → new MP3 without transcript (existing behaviour)
+  //   'pair'          → new MP3 + matching .stt.json uploaded together
+  //   'stt-only'      → .stt.json for an MP3 that already exists in catalogue
+  //   'stt-needs-mp3' → .stt.json selected, but MP3 is absent from catalogue (blocked)
+  let uploadMode = $state('none');
+  let sttTargetFilename = $state(""); // Exact <stem>.mp3 target for /api/upload-stt
+  let pairingNotice = $state("");     // Informational note (e.g. "MP3 already exists; STT only")
+  let pairingError = $state("");      // Blocking pairing error (stem mismatch, wrong type, etc.)
+  let sttWarnings = $state([]);       // Non-blocking quality warnings returned by /api/upload-stt
 
   let metadata = $state({});
   let isUploading = $state(false);
@@ -53,7 +71,7 @@
     if (previewUrl) URL.revokeObjectURL(previewUrl);
   });
 
-  // Helper to generate a blank metadata object with ALL schema keys
+   // Helper to generate a blank metadata object with ALL schema keys
   function generateBlankMetadata(filename, audioHash) {
     const blank = {
       filename: filename,
@@ -71,10 +89,14 @@
         }
       }
     }
-    
-    // Remove internal system fields we don't want in the form at all
+
+    // Remove internal system fields and machine-managed companion fields
+    // so they never appear as editable inputs or travel on /api/upload-track.
     delete blank.id;
-    delete blank.hash; 
+    delete blank.hash;
+    for (const key of COMPANION_FIELDS) {
+      delete blank[key];
+    }
 
     return blank;
   }
@@ -89,140 +111,249 @@
       }));
     }
 
-    // Release the preview blob URL BEFORE clearing state. If a preview is
-    // playing, its source dies here and playback stops — intended: the
-    // user has discarded the file. (Player will show its generic error
-    // state briefly; the next play action replaces it.)
+    // Release the preview blob URL BEFORE clearing state.
     if (previewUrl) URL.revokeObjectURL(previewUrl);
     previewUrl = "";
     previewTrack = null;
 
     selectedFile = null;
+    selectedSTTFile = null;
+    fileAudioHash = "";
     metadata = {};
     duplicateWarning = "";
+    uploadMode = 'none';
+    sttTargetFilename = "";
+    pairingNotice = "";
+    pairingError = "";
+    sttWarnings = [];
     statusMessage = "";
     isCalculatingHash = false;
 
-    // Reset the native HTML file input so it's ready for a new selection
-    if (fileInput) {
-      fileInput.value = '';
-    }
+    // Reset both native HTML file inputs so they are ready for a new selection
+    if (fileInput) fileInput.value = '';
+    if (partnerFileInput) partnerFileInput.value = '';
   }
 
-  // 1. Handle File Selection & Calculate MD5
+  // Classifies a chosen File as 'mp3' or 'stt' and returns its exact-case stem.
+  // Case is preserved byte-for-byte per Invariant 11; never normalised.
+  function parseUploadFile(file) {
+    const name = file.name;
+    const lower = name.toLowerCase();
+    if (lower.endsWith('.stt.json') && name.length > 9) {
+      return { kind: 'stt', stem: name.slice(0, -9) };
+    }
+    if (lower.endsWith('.mp3') && name.length > 4) {
+      return { kind: 'mp3', stem: name.slice(0, -4) };
+    }
+    return { kind: 'unknown', stem: '' };
+  }
+
+  // Stops and revokes any active local audio preview.
+  function clearLocalPreview() {
+    if (previewTrack) {
+      window.dispatchEvent(new CustomEvent('preview-discarded', {
+        detail: { filename: previewTrack.filename }
+      }));
+    }
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = "";
+    previewTrack = null;
+  }
+
+  // Computes lowercase 64-char hex SHA-256 over raw file bytes, matching
+  // Go's stt.SHA256Hex (Invariant 14). Returns "" if Web Crypto is
+  // unavailable (e.g. non-localhost plain HTTP), degrading gracefully.
+  async function calculateSHA256Hex(file) {
+    if (!globalThis.crypto?.subtle) return "";
+    const buffer = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  // 1a. Primary multi-file input handler (1 or 2 files: .mp3 and/or .stt.json)
   async function handleFileChange(event) {
-    console.log("File input changed");
-    selectedFile = event.target.files[0];
-    if (!selectedFile) return;
+    const files = Array.from(event.target.files || []);
+    if (files.length === 0) return;
 
-    console.log("Selected file:", selectedFile.name);
+    // Reset partner picker when starting a fresh primary selection
+    if (partnerFileInput) partnerFileInput.value = '';
 
+    let mp3File = null;
+    let sttFile = null;
+
+    for (const file of files) {
+      const info = parseUploadFile(file);
+      if (info.kind === 'mp3') {
+        if (mp3File) {
+          pairingError = "❌ Please select at most one .mp3 file at a time.";
+          uploadMode = 'none';
+          return;
+        }
+        mp3File = file;
+      } else if (info.kind === 'stt') {
+        if (sttFile) {
+          pairingError = "❌ Please select at most one .stt.json file at a time.";
+          uploadMode = 'none';
+          return;
+        }
+        sttFile = file;
+      } else {
+        pairingError = `❌ Unsupported file "${file.name}". Select an .mp3 file and/or a matching .stt.json pack.`;
+        uploadMode = 'none';
+        return;
+      }
+    }
+
+    await applyFileSelection(mp3File, sttFile);
+  }
+
+  // 1b. Partner input handler: merges a newly picked .mp3 or .stt.json
+  //     with whichever file is already selected, without losing progress.
+  async function handlePartnerFileChange(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    const info = parseUploadFile(file);
+    if (info.kind === 'mp3') {
+      await applyFileSelection(file, selectedSTTFile);
+    } else if (info.kind === 'stt') {
+      await applyFileSelection(selectedFile, file);
+    } else {
+      pairingError = `❌ Unsupported file "${file.name}". Select a matching .mp3 or .stt.json file.`;
+    }
+    if (partnerFileInput) partnerFileInput.value = '';
+  }
+
+  // 1c. Resolves the 4-case pairing rules for (mp3File, sttFile).
+  async function applyFileSelection(mp3File, sttFile) {
+    // Clear previous messages/state before re-evaluating
     duplicateWarning = "";
-     try {
+    pairingNotice = "";
+    pairingError = "";
+    sttWarnings = [];
+    statusMessage = "";
+    selectedFile = mp3File;
+    selectedSTTFile = sttFile;
+
+    const mp3Info = mp3File ? parseUploadFile(mp3File) : null;
+    const sttInfo = sttFile ? parseUploadFile(sttFile) : null;
+
+    // Hard gate when both files are chosen: exact-case stem must match.
+    if (mp3Info && sttInfo && mp3Info.stem !== sttInfo.stem) {
+      clearLocalPreview();
+      metadata = {};
+      uploadMode = 'none';
+      sttTargetFilename = "";
+      pairingError = `❌ Filename stem mismatch: "${mp3File.name}" and "${sttFile.name}" must share the exact same stem (case-sensitive).`;
+      return;
+    }
+
+    const stem = mp3Info ? mp3Info.stem : sttInfo.stem;
+    const targetMP3 = mp3File ? mp3File.name : `${stem}.mp3`;
+    sttTargetFilename = targetMP3;
+
+    const existingTrack = !isCatalogLoading && catalog.tracks
+      ? catalog.tracks.find(track => track.filename === targetMP3)
+      : null;
+
+    // CASE A: STT is present AND target MP3 already exists in R2/catalog.
+    // Even if the admin also selected the MP3, we upload ONLY the transcript
+    // rather than blocking with a duplicate-MP3 error.
+    if (sttFile && existingTrack) {
+      clearLocalPreview();
+      metadata = {};
+      fileAudioHash = "";
+      uploadMode = 'stt-only';
+
+      // Skip identical re-uploads (matches bulk-upload's stt-hash skip rule
+      // and UploadManager's duplicate MP3 check). Prevents wasted Render
+      // bandwidth and catches accidentally picking an unmodified pack.
+      if (existingTrack['stt-hash']) {
+        const localSTTHash = await calculateSHA256Hex(sttFile);
+        if (localSTTHash && localSTTHash === existingTrack['stt-hash']) {
+          duplicateWarning = `⚠️ "${sttFile.name}" is identical to the transcript already published for "${targetMP3}" (unchanged) — nothing to upload.`;
+          return;
+        }
+      }
+
+      const replaceNote = existingTrack['stt-hash']
+        ? ' This will replace the existing transcript.'
+        : '';
+      pairingNotice = mp3File
+        ? `ℹ️ "${targetMP3}" already exists in the catalog — MP3 upload skipped; only "${sttFile.name}" will be uploaded.${replaceNote}`
+        : `✅ Matched existing catalog track "${targetMP3}". Ready to upload "${sttFile.name}".${replaceNote}`;
+      return;
+    }
+
+    // CASE B: STT only, and target MP3 is NOT in catalog → block and prompt
+    // for the matching MP3 (no orphan transcripts allowed).
+    if (sttFile && !mp3File && !existingTrack) {
+      clearLocalPreview();
+      metadata = {};
+      fileAudioHash = "";
+      uploadMode = 'stt-needs-mp3';
+      pairingError = `⛔ "${targetMP3}" is not in the catalog yet. A transcript cannot be uploaded without its MP3 — select "${targetMP3}" below to upload both as a pair.`;
+      return;
+    }
+
+    // CASE C & D: MP3 is present (either alone, or paired with a matching STT
+    // for a brand-new track). Run audio hashing, duplicate checks, metadata
+    // form population, and local audio preview.
+    uploadMode = sttFile ? 'pair' : 'mp3-only';
+    if (sttFile) {
+      pairingNotice = `✅ Paired "${mp3File.name}" + "${sttFile.name}". Both will be uploaded together.`;
+    }
+
+    try {
       statusMessage = "Calculating file hash...";
       isCalculatingHash = true;
 
-      // Calculate MD5 using SparkMD5
-      fileAudioHash = await calculateAudioHash(selectedFile);
+      fileAudioHash = await calculateAudioHash(mp3File);
 
       isCalculatingHash = false;
       statusMessage = "";
 
-      // 2. Duplicate Check (Filename & Hash)
-      //    Check if catalog is loaded first to prevent errors
-      
-      // Inform the user if the catalog isn't ready yet!
       if (isCatalogLoading) {
         duplicateWarning = "⏳ The catalog is still loading. Duplicate check skipped.";
       } else if (catalog.tracks && catalog.tracks.length > 0) {
-        // Check for exact filename match first
-        const matchedByFilename = catalog.tracks.find(track => track.filename === selectedFile.name);
-        
-        // Check for audio content match
+        const matchedByFilename = catalog.tracks.find(track => track.filename === mp3File.name);
+
         let matchedByHash = null;
         if (!matchedByFilename && fileAudioHash !== "error") {
           matchedByHash = catalog.tracks.find(track => track['audio-hash'] === fileAudioHash);
         }
 
-        // Provide specific, actionable feedback
         if (matchedByFilename) {
-          duplicateWarning = `⚠️ Warning: A file named "${selectedFile.name}" already exists in the catalog!`;
+          duplicateWarning = `⚠️ Warning: A file named "${mp3File.name}" already exists in the catalog!`;
         } else if (matchedByHash) {
           duplicateWarning = `⚠️ Warning: The audio content of this file is identical to an existing track: "${matchedByHash.filename}"!`;
         }
-              }
+      }
     } catch (error) {
       console.error("❌ ERROR during file processing:", error);
       statusMessage = "";
       duplicateWarning = "⚠️ Could not calculate audio hash. Duplicate check skipped.";
-      fileAudioHash = "error"; // Set a fallback so metadata still populates
-    
+      fileAudioHash = "error";
     } finally {
-       // ALWAYS reset the loading state
       isCalculatingHash = false;
 
-      // 3. Pre-fill dynamic metadata form (Guaranteed to run!)
-       metadata = generateBlankMetadata(selectedFile.name, fileAudioHash || "unknown");
-
-      // Create a temporary Blob URL for the local preview.
-      // References the in-memory File directly — zero-copy, instant,
-      // seekable. Revoking the previous URL (if a preview was already
-      // playing) stops that audio: the blob source dies, Player's error
-      // listener shows the generic playback-error state. That is the
-      // CORRECT outcome — the form has moved on to a new file.
-      if (previewUrl) URL.revokeObjectURL(previewUrl); // Clean up old one if exists
-      previewUrl = URL.createObjectURL(selectedFile);
-
-      // Tell the player to stop the OLD preview before we kill its URL.
-      // Revocation alone doesn't stop an already-loaded element (see
-      // Player's preview-discarded handler), so the stop is explicit.
-      if (previewTrack) {
-        window.dispatchEvent(new CustomEvent('preview-discarded', {
-          detail: { filename: previewTrack.filename }
-        }));
+      // Preserve any edits already typed if the admin just attached a partner
+      // .stt.json to an MP3 they had already loaded.
+      if (metadata.filename !== mp3File.name) {
+        metadata = generateBlankMetadata(mp3File.name, fileAudioHash || "unknown");
       }
-      if (previewUrl) URL.revokeObjectURL(previewUrl); // Clean up old one if exists
-      previewUrl = URL.createObjectURL(selectedFile);
 
-      // Construct the Virtual Track for the global player's preview.
-      //
-      // CONTRACT (see Player.loadTrack Tier 0 + the preview design doc):
-      //   - filename: 'preview-' prefix. Player's playTrack() dispatches
-      //     on filename equality (CASE 1 toggle / CASE 2 queue-hit); the
-      //     prefix can never collide with a catalog or queued track, so
-      //     the preview always lands in CASE 3 (streaming detour) —
-      //     queue untouched, bookmark untouched, nothing persisted.
-      //   - localBlob: the audio source. Tier 0 consumes it and returns
-      //     before any OPFS/presigned logic runs.
-      //   - NO hash: both OPFS tiers and the background cache are
-      //     `if (track.hash)` gated — an unuploaded file must never
-      //     enter the offline cache under any hash.
-      //   - NO position/playbackRate: nothing to resume.
-      //   - UploadManager owns the URL lifecycle: revoke on new-file
-      //     select, cancel, or unmount (onDestroy). NOT on upload
-      //     success — the File stays valid and the admin may keep
-      //     listening while preparing the next upload.
+      // Rebuild local preview blob URL cleanly (single revoke/create).
+      clearLocalPreview();
+      previewUrl = URL.createObjectURL(mp3File);
       previewTrack = {
-        filename: `preview-${selectedFile.name}`,
-        title: metadata.title || selectedFile.name,
+        filename: `preview-${mp3File.name}`,
+        title: metadata.title || mp3File.name,
         speaker: metadata.artist || 'Local preview',
         localBlob: previewUrl
       };
-
-      // Create a temporary Blob URL for local playback
-      //if (previewUrl) URL.revokeObjectURL(previewUrl); // Clean up old one if exists
-      //previewUrl = URL.createObjectURL(selectedFile);
-
-      // Construct a temporary Track object to send to the player
-      //previewTrack = {
-      //  id: metadata.filename,
-      //  filename: metadata.filename,
-      //  hash: fileAudioHash || "unknown",
-      //  title: metadata.title,
-      //  artist: metadata.artist,
-      //  metadata: metadata,
-      //  localPreviewUrl: previewUrl // <-- The magic key!
-      //};
     }
   }
  
@@ -264,86 +395,268 @@
     });
   }
   
-  // Handle Submit & Upload with Progress
+    // Uploads a new MP3 + metadata via XHR so the progress bar tracks large bodies.
+  // Returns { ok, status, unauthorized, body, error }.
+  function uploadMP3WithProgress(file, metadataPayload) {
+    return new Promise((resolve) => {
+      const formData = new FormData();
+      formData.append("audioFile", file);
+      formData.append("metadata", JSON.stringify({
+        filename: metadataPayload.filename,
+        metadata: metadataPayload
+      }));
+
+      const xhr = new XMLHttpRequest();
+
+      xhr.upload.addEventListener("progress", (e) => {
+        if (e.lengthComputable) {
+          uploadProgress = Math.round((e.loaded / e.total) * 100);
+        }
+      });
+
+      xhr.onload = () => {
+        if (xhr.status === 200) {
+          let body = {};
+          try { body = JSON.parse(xhr.responseText); } catch {}
+          resolve({ ok: true, status: 200, body });
+        } else if (xhr.status === 401) {
+          resolve({ ok: false, status: 401, unauthorized: true });
+        } else {
+          resolve({ ok: false, status: xhr.status, error: xhr.responseText || `server returned ${xhr.status}` });
+        }
+      };
+
+      xhr.onerror = () => {
+        resolve({ ok: false, status: 0, error: "Network error during MP3 upload." });
+      };
+
+      // open() first, then set headers — setRequestHeader throws before open().
+      xhr.open("POST", `${import.meta.env.PUBLIC_API_BASE_URL}/api/upload-track`);
+      for (const [key, value] of Object.entries(authClient.authHeader())) {
+        xhr.setRequestHeader(key, value);
+      }
+      xhr.send(formData);
+    });
+  }
+
+  // Uploads a canonical .stt.json pack for an existing MP3 via /api/upload-stt.
+  // Server owns validation, slim projection, R2 PUTs, metadata & catalog/abstracts updates.
+  async function uploadSTTToServer(targetFilename, sttFile) {
+    const formData = new FormData();
+    formData.append("filename", targetFilename);
+    formData.append("sttFile", sttFile);
+
+    const response = await authClient.fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/upload-stt`, {
+      method: "POST",
+      body: formData
+    });
+
+    if (response.status === 401) {
+      return { ok: false, status: 401, unauthorized: true };
+    }
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      return { ok: false, status: response.status, error: text || `server returned ${response.status}` };
+    }
+
+    const data = await response.json();
+    return { ok: true, status: 200, body: data };
+  }
+
+  // Refreshes the in-memory catalog after any write so consecutive uploads
+  // in the same session see the newly uploaded track/companion immediately.
+  async function refreshLocalCatalog() {
+    clearCatalogMemoryCache();
+    try {
+      const tracksArray = await getCatalog();
+      catalog = { tracks: tracksArray };
+    } catch (err) {
+      console.warn("Could not refresh catalog after upload:", err);
+    }
+  }
+
+  // Handle Submit & Upload for all active modes: 'mp3-only', 'stt-only', 'pair'
   async function handleUpload() {
-    if (!selectedFile || duplicateWarning) return;
+    if (isUploading || isCatalogLoading || duplicateWarning || pairingError) return;
+    if (uploadMode === 'none' || uploadMode === 'stt-needs-mp3') return;
 
     isUploading = true;
     uploadProgress = 0;
-    statusMessage = "Uploading to R2...";
+    sttWarnings = [];
 
-    // Prepare metadata payload (strip system fields)
-    const metadataPayload = { ...metadata };
-    // No need to delete id/hash as generateBlankMetadata already removed them
+    try {
+      // ── MODE 1: STT only (MP3 already in catalog) ──────────────────
+      if (uploadMode === 'stt-only') {
+        statusMessage = `Uploading transcript for "${sttTargetFilename}"...`;
+        const sttRes = await uploadSTTToServer(sttTargetFilename, selectedSTTFile);
 
-    const formData = new FormData();
-    formData.append("audioFile", selectedFile);
-    formData.append("metadata", JSON.stringify({
-      filename: metadata.filename,
-      metadata: metadataPayload
-    }));
+        if (sttRes.unauthorized) {
+          authClient.clearToken();
+          statusMessage = "🔒 Session expired — sign in again, then press Upload.";
+          return;
+        }
+        if (!sttRes.ok) {
+          statusMessage = `❌ Transcript upload failed (${sttRes.status}): ${sttRes.error}`;
+          return;
+        }
 
-    // Use XMLHttpRequest for upload progress tracking
-    const xhr = new XMLHttpRequest();
-    
-    xhr.upload.addEventListener("progress", (e) => {
-      if (e.lengthComputable) {
-        uploadProgress = Math.round((e.loaded / e.total) * 100);
+        const data = sttRes.body || {};
+        sttWarnings = Array.isArray(data.warnings) ? data.warnings : [];
+        if (data.status === 'partial') {
+          statusMessage = `⚠️ Partial transcript upload: ${data.detail || 'refresh and retry to complete.'}`;
+        } else {
+          statusMessage = `✅ Transcript uploaded (${data.blocks} blocks)! Catalog and abstracts updated.`;
+        }
+        await refreshLocalCatalog();
+        return;
       }
-    });
 
-    xhr.onload = () => {
-      if (xhr.status === 200) {
-        statusMessage = "✅ Upload complete! Catalog updated.";
-         // This forces the store to re-fetch the fresh catalog from the server
-        clearCatalogMemoryCache(); 
-      } else if (xhr.status === 401) {
-        // NEW: the session died mid-work (TTL expiry or server restart).
-        // Clear the token so the guard redirects on next navigation, and
-        // tell the admin plainly — a generic "upload failed" here would
-        // send them debugging their file instead of their session.
+      // ── MODE 2 & 3: MP3 only, or MP3 + STT pair ────────────────────
+      statusMessage = "Uploading MP3 to R2...";
+      const metadataPayload = { ...metadata };
+      const mp3Res = await uploadMP3WithProgress(selectedFile, metadataPayload);
+
+      if (mp3Res.unauthorized) {
         authClient.clearToken();
         statusMessage = "🔒 Session expired — sign in again. Your metadata is still filled in; re-login then press Upload.";
-      } else {
-        statusMessage = `❌ Upload failed (server returned ${xhr.status}).`;
+        return;
       }
-      isUploading = false;
-    };
+      if (!mp3Res.ok) {
+        statusMessage = `❌ MP3 upload failed (${mp3Res.status}): ${mp3Res.error}`;
+        return;
+      }
 
-    xhr.onerror = () => {
-      statusMessage = "❌ Network error during upload.";
-      isUploading = false;
-    };
+      const mp3PartialNote = mp3Res.body?.status === 'partial'
+        ? ` (Note: ${mp3Res.body.detail})`
+        : '';
 
-    // NEW: open() first, then set headers — setRequestHeader throws if
-    // called before the connection is opened. The Bearer token here is
-    // what carries the request through authMiddleware.
-    xhr.open("POST", `${import.meta.env.PUBLIC_API_BASE_URL}/api/upload-track`);
-    for (const [key, value] of Object.entries(authClient.authHeader())) {
-      xhr.setRequestHeader(key, value);
+      // If no companion pack was attached, we are done.
+      if (uploadMode === 'mp3-only' || !selectedSTTFile) {
+        statusMessage = `✅ Upload complete! Catalog updated.${mp3PartialNote}`;
+        await refreshLocalCatalog();
+        return;
+      }
+
+      // Pair mode: MP3 succeeded; now publish the companion pack.
+      statusMessage = "MP3 uploaded — now uploading transcript...";
+      const sttRes = await uploadSTTToServer(metadata.filename, selectedSTTFile);
+      await refreshLocalCatalog();
+
+      if (sttRes.unauthorized) {
+        authClient.clearToken();
+        // MP3 is already in R2; switch to stt-only so re-pressing Upload
+        // retries ONLY the transcript without re-uploading the MP3.
+        uploadMode = 'stt-only';
+        selectedFile = null;
+        metadata = {};
+        statusMessage = "⚠️ MP3 uploaded, but session expired before transcript upload — sign in again and press Upload to finish the transcript.";
+        return;
+      }
+      if (!sttRes.ok) {
+        // Honest partial outcome (Principle P4): MP3 is live, STT failed.
+        // Switch to stt-only so the admin can fix/re-pick .stt.json and retry.
+        uploadMode = 'stt-only';
+        selectedFile = null;
+        metadata = {};
+        statusMessage = `⚠️ MP3 uploaded${mp3PartialNote}, but transcript failed (${sttRes.status}): ${sttRes.error}`;
+        return;
+      }
+
+      const data = sttRes.body || {};
+      sttWarnings = Array.isArray(data.warnings) ? data.warnings : [];
+      if (data.status === 'partial') {
+        statusMessage = `⚠️ MP3 uploaded${mp3PartialNote}; transcript partial: ${data.detail}`;
+      } else {
+        statusMessage = `✅ Pair upload complete! MP3 and transcript (${data.blocks} blocks) published.${mp3PartialNote}`;
+      }
+    } catch (err) {
+      console.error("Upload error:", err);
+      statusMessage = `❌ Upload error: ${err instanceof Error ? err.message : 'Network error'}`;
+    } finally {
+      isUploading = false;
     }
-    xhr.send(formData);
   }
+
 </script>
 
 <div class="bg-slate-800 p-6 rounded-lg border border-slate-700 shadow-xl">
-  <h3 class="text-xl font-bold text-cyan-400 mb-4">Upload New Track</h3>
+  <h3 class="text-xl font-bold text-cyan-400 mb-2">Upload Track / Transcript</h3>
+  <p class="text-xs text-slate-400 mb-4">
+    Select an <span class="font-mono text-slate-300">.mp3</span>, a matching
+    <span class="font-mono text-slate-300">.stt.json</span> transcript pack, or both together.
+  </p>
 
-  <!-- 1. File Input -->
+  <!-- 1. Multi-File Input (.mp3 and/or .stt.json) -->
+  <!-- Note: accept uses ".json" alongside ".mp3" because Windows Explorer
+       matches only the final extension; parseUploadFile enforces ".stt.json". -->
   <div class="mb-4">
-    <input 
-      type="file" 
-      accept="audio/mpeg"
+    <input
+      type="file"
+      multiple
+      accept=".mp3,.json,audio/mpeg,application/json"
       onchange={handleFileChange}
-      disabled={isCatalogLoading}
+      disabled={isCatalogLoading || isUploading}
       bind:this={fileInput}
       class="block w-full text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-sm file:font-semibold file:bg-cyan-500 file:text-slate-900 hover:file:bg-cyan-400 cursor-pointer"
     />
   </div>
-   <!-- Preview Button -->
+
+  <!-- Hidden secondary picker triggered by the partner-prompt buttons below -->
+  <input
+    type="file"
+    accept={uploadMode === 'stt-needs-mp3' ? '.mp3,audio/mpeg' : '.json,application/json'}
+    onchange={handlePartnerFileChange}
+    bind:this={partnerFileInput}
+    class="hidden"
+  />
+
+  <!-- Selected files summary strip -->
+  {#if selectedFile || selectedSTTFile}
+    <div class="mb-4 p-3 bg-slate-900/60 border border-slate-700 rounded text-xs space-y-1">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-slate-400">MP3:</span>
+        <span class="font-mono text-slate-200 truncate flex-1 text-right">
+          {selectedFile ? selectedFile.name : (uploadMode === 'stt-only' ? `${sttTargetFilename} (already in catalog)` : '(not selected)')}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-slate-400">Transcript:</span>
+        <span class="font-mono text-slate-200 truncate flex-1 text-right">
+          {selectedSTTFile ? selectedSTTFile.name : '(none attached)'}
+        </span>
+      </div>
+
+      <!-- Partner prompts: let the admin attach the missing half without starting over -->
+      {#if uploadMode === 'stt-needs-mp3'}
+        <div class="pt-2">
+          <button
+            type="button"
+            onclick={() => partnerFileInput?.click()}
+            disabled={isUploading}
+            class="bg-cyan-500 hover:bg-cyan-400 text-slate-900 font-bold py-1.5 px-3 rounded text-xs transition-colors"
+          >
+            + Select "{sttTargetFilename}" to upload as a pair
+          </button>
+        </div>
+      {:else if selectedFile && !selectedSTTFile}
+        <div class="pt-2">
+          <button
+            type="button"
+            onclick={() => partnerFileInput?.click()}
+            disabled={isUploading}
+            class="bg-slate-700 hover:bg-slate-600 text-cyan-300 font-semibold py-1.5 px-3 rounded text-xs transition-colors"
+          >
+            + Attach matching .stt.json {duplicateWarning ? '(upload transcript only)' : '(optional)'}
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <!-- Preview Button (when a local MP3 is selected) -->
   {#if previewTrack}
     <div class="mb-4">
-      <button 
+      <button
         onclick={() => window.dispatchEvent(new CustomEvent('play-track', { detail: previewTrack }))}
         class="bg-emerald-500 hover:bg-emerald-400 px-4 py-2 rounded text-slate-900 font-bold text-sm transition-colors">
         ▶ Preview Audio Locally
@@ -355,49 +668,79 @@
     <p class="text-yellow-400 text-sm mb-4">{statusMessage}</p>
   {/if}
 
+  {#if pairingNotice}
+    <div class="bg-cyan-950/60 border border-cyan-600/60 text-cyan-200 p-3 rounded mb-4 text-sm">
+      {pairingNotice}
+    </div>
+  {/if}
+
+  {#if pairingError}
+    <div class="bg-red-900/50 border border-red-500 text-red-300 p-3 rounded mb-4 text-sm">
+      {pairingError}
+    </div>
+  {/if}
+
   {#if duplicateWarning}
     <div class="bg-red-900/50 border border-red-500 text-red-300 p-3 rounded mb-4 text-sm">
       {duplicateWarning}
     </div>
   {/if}
 
-  <!-- 3. Dynamic Metadata Form -->
-  <!-- Filename and audio-hash are visible but locked. id/hash are hidden. -->
-  {#if metadata.filename}
-    <!-- SHARED COMPONENT -->
+  <!-- 3. Dynamic Metadata Form (shown only when uploading a NEW MP3) -->
+  <!-- Companion fields are hidden alongside id/hash; filename and audio-hash are readonly. -->
+  {#if metadata.filename && (uploadMode === 'mp3-only' || uploadMode === 'pair')}
     <div class="mb-6">
-      <MetadataForm 
-        bind:metadata 
-        hiddenFields={['id', 'hash']} 
-        readonlyFields={['filename', 'audio-hash']} 
+      <MetadataForm
+        bind:metadata
+        hiddenFields={['id', 'hash', ...COMPANION_FIELDS]}
+        readonlyFields={['filename', 'audio-hash']}
       />
     </div>
-  
-    <!-- 4. Upload & Cancel Buttons & Progress -->
+  {/if}
+
+  <!-- 4. Upload & Cancel Buttons & Progress -->
+  {#if uploadMode !== 'none' || pairingError}
     <div class="flex gap-4">
-       <button 
+      <button
         onclick={handleCancelUpload}
         disabled={isUploading}
         class="flex-1 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-2 px-4 rounded transition-colors">
         Cancel
       </button>
 
-      <button 
+      <button
         onclick={handleUpload}
-        disabled={isUploading || isCatalogLoading || duplicateWarning}
+        disabled={isUploading || isCatalogLoading || !!duplicateWarning || !!pairingError || uploadMode === 'stt-needs-mp3' || uploadMode === 'none'}
         class="flex-1 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-900 font-bold py-2 px-4 rounded transition-colors">
-        {isUploading ? `Uploading... ${uploadProgress}%` : '🚀 Upload Track'}
+        {#if isUploading}
+          {uploadMode === 'stt-only' ? 'Uploading transcript...' : `Uploading... ${uploadProgress}%`}
+        {:else if uploadMode === 'pair'}
+          🚀 Upload Track + Transcript
+        {:else if uploadMode === 'stt-only'}
+          📄 Upload Transcript Only
+        {:else}
+          🚀 Upload Track
+        {/if}
       </button>
     </div>
 
-    {#if isUploading}
+    {#if isUploading && uploadMode !== 'stt-only'}
       <div class="w-full bg-slate-700 rounded-full h-2.5 mt-4">
         <div class="bg-cyan-500 h-2.5 rounded-full transition-all duration-200" style="width: {uploadProgress}%"></div>
       </div>
     {/if}
 
-    {#if statusMessage}
+    {#if statusMessage && !isCalculatingHash}
       <p class="mt-4 text-center text-sm font-medium text-cyan-400">{statusMessage}</p>
+    {/if}
+
+    {#if sttWarnings.length > 0}
+      <div class="mt-3 bg-yellow-950/60 border border-yellow-600/60 text-yellow-200 p-3 rounded text-xs space-y-1">
+        <p class="font-bold">⚠️ Quality warnings (published anyway):</p>
+        {#each sttWarnings as warn}
+          <p>• {warn}</p>
+        {/each}
+      </div>
     {/if}
   {/if}
 </div>

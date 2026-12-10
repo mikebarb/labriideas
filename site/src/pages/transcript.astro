@@ -1,0 +1,21 @@
+---
+// src/pages/transcript.astro
+//
+// Full transcript view.
+//
+// One static route with the lecture filename in the query string
+// (?file=...). Lectures are added dynamically without rebuilding the
+// site, so a per-lecture static route is not possible.
+//
+// The page is client-rendered: it fetches a signed URL from
+// /api/transcript, then fetches the derived slim artefact directly from
+// R2. The canonical .stt.json pack never reaches the browser.
+import LabriLayout from '../layouts/LabriLayout.astro';
+import TranscriptView from '../components/TranscriptView.svelte';
+
+const apiBase = import.meta.env.PUBLIC_API_BASE_URL;
+---
+
+<LabriLayout title="Transcript">
+  <TranscriptView client:load {apiBase} />
+</LabriLayout>

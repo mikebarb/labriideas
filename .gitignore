@@ -8,5 +8,8 @@ publisher/publisher.exe
 # Database (Local state only)
 publisher/catalog.db
 
+# output from test tool runs
+publisher/out
+
 # Environment Secrets
 *.env

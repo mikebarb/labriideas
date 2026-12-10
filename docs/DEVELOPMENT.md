@@ -46,8 +46,8 @@ Ensure you have installed:
 
 ## 4. Operational Commands
 Open two terminal instances within VS Code:
-*   **Backend:** 'cd publisher' then `go run main.go`
-*   **Frontend:** `cd web` then `npm run dev`
+*   **Backend:** 'cd publisher' then `go run .`
+*   **Frontend:** `cd site` then `npm run dev`
 
 ## 5. Troubleshooting & Tips
 *   **Port Conflicts:** If `go run main.go` fails with "address already in use", use `netstat -ano | findstr :8080` in PowerShell to find and kill the blocking process.

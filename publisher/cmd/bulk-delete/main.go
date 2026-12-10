@@ -36,6 +36,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/joho/godotenv"
 
+	"github.com/mikebarb/labriideas-publisher/pkg/abstracts"
 	"github.com/mikebarb/labriideas-publisher/pkg/cache"
 	"github.com/mikebarb/labriideas-publisher/pkg/catalog"
 	"github.com/mikebarb/labriideas-publisher/pkg/client"
@@ -43,6 +44,7 @@ import (
 	"github.com/mikebarb/labriideas-publisher/pkg/jobs"
 	"github.com/mikebarb/labriideas-publisher/pkg/params"
 	"github.com/mikebarb/labriideas-publisher/pkg/storage"
+	"github.com/mikebarb/labriideas-publisher/pkg/stt"
 )
 
 func main() {
@@ -226,10 +228,11 @@ func main() {
 	// A delete that reported success may still have left the object (a
 	// transport retry, a proxy, an unexpected 4xx). HEAD is the proof.
 	fmt.Println("\n--- Verifying objects are gone from R2 ---")
-	r2, store := buildR2()
+	r2, store, abstractsStore := buildR2()
 
 	raced := append(append([]string{}, deleted...), partial...)
 	var stillPresent []string
+	var companionStillPresent []string
 	for i, fn := range raced {
 		if (i+1)%50 == 0 {
 			log.Printf("  … verified %d/%d", i+1, len(raced))
@@ -243,20 +246,33 @@ func main() {
 		if exists {
 			stillPresent = append(stillPresent, fn)
 		}
-	}
-	sort.Strings(stillPresent)
 
-	if len(stillPresent) > 0 {
-		sortByRow(stillPresent)
-		fmt.Printf("\n⚠️  %d object(s) still present in R2 after deletion:\n", len(stillPresent))
-		for i, fn := range stillPresent {
-			if i >= 10 {
-				fmt.Printf("    … and %d more\n", len(stillPresent)-10)
-				break
+		// Companion checks: only meaningful when the track previously
+		// advertised a companion. Skip silently for tracks that had
+		// none, because DeleteObject on an absent key is a legal no-op
+		// and a check for absence is redundant.
+		//
+		// catalogueMap is the pre-delete gate copy, still in scope:
+		// it tells us whether ___(stt|slim).json.gz should have existed.
+		if row, had := catalogMap[fn]; had {
+			if row["stt-hash"] != "" {
+				if k, kerr := stt.STTKey(fn); kerr == nil {
+					if ex, _ := objectExists(ctx, r2, k); ex {
+						companionStillPresent = append(companionStillPresent, k)
+					}
+				}
 			}
-			fmt.Printf("    Row %-5d%s\n", rowFor(rowOf, fn), fn)
+			if row["slim-hash"] != "" {
+				if k, kerr := stt.SlimKey(fn); kerr == nil {
+					if ex, _ := objectExists(ctx, r2, k); ex {
+						companionStillPresent = append(companionStillPresent, k)
+					}
+				}
+			}
 		}
 	}
+	sort.Strings(stillPresent)
+	sort.Strings(companionStillPresent)
 
 	// ── 6. REBUILD: one authoritative catalog write-back ─────
 	// Concurrent hot-patches can lose an update (Load→Save has no
@@ -301,6 +317,16 @@ func main() {
 			fmt.Printf("    Row %-5d%s\n", rowFor(rowOf, fn), fn)
 		}
 	}
+	if len(companionStillPresent) > 0 {
+		fmt.Printf("\n⚠️  %d companion object(s) still present in R2:\n", len(companionStillPresent))
+		for i, k := range companionStillPresent {
+			if i >= 10 {
+				fmt.Printf("    … and %d more\n", len(companionStillPresent)-10)
+				break
+			}
+			fmt.Printf("    %s\n", k)
+		}
+	}
 
 	var stale []string
 	for _, fn := range raced {
@@ -321,6 +347,36 @@ func main() {
 		}
 	}
 
+	// ── 7b. Abstract index must not retain entries for deleted tracks ──
+	//
+	// The abstract index is a separate derived artefact. Step 6's rebuild
+	// chains ReconcileAbstracts, which should have removed these entries
+	// and written abstracts.json.gz. If some survived, the rebuild is
+	// incomplete or was suppressed by a cooldown, and the operator needs
+	// to see it as a distinct failure class from "catalogue still has
+	// stale tracks".
+	var staleAbstracts []string
+	if idx, _, aerr := abstractsStore.LoadIndex(ctx); aerr == nil {
+		for _, e := range idx.Abstracts {
+			if _, wasDeleted := rowOf[e.Filename]; wasDeleted {
+				staleAbstracts = append(staleAbstracts, e.Filename)
+			}
+		}
+	} else if !errors.Is(aerr, abstracts.ErrAbstractsMissing) {
+		log.Printf("  abstract index verification failed: %v", aerr)
+	}
+	sort.Strings(staleAbstracts)
+	if len(staleAbstracts) > 0 {
+		fmt.Printf("\n🔴 %d abstract entr(y/ies) still present after rebuild:\n", len(staleAbstracts))
+		for i, fn := range staleAbstracts {
+			if i >= 10 {
+				fmt.Printf("    … and %d more\n", len(staleAbstracts)-10)
+				break
+			}
+			fmt.Printf("    %s\n", fn)
+		}
+	}
+
 	// ── 8. Summary ───────────────────────────────────────────
 	fmt.Printf("\n=== BULK DELETE COMPLETE ===\n")
 	fmt.Printf("🟢 Deleted:               %d\n", len(deleted))
@@ -330,14 +386,22 @@ func main() {
 	if len(stillPresent) > 0 {
 		fmt.Printf("🔴 STILL IN R2:           %d  (deletion did not take effect)\n", len(stillPresent))
 	}
+	if len(companionStillPresent) > 0 {
+		fmt.Printf("🔴 STILL IN R2 (companion):  %d  (companion deletion did not take effect)\n", len(companionStillPresent))
+	}
 	if len(stale) > 0 {
 		fmt.Printf("🔴 STILL IN CATALOG:      %d  (rebuild did not clear them)\n", len(stale))
 	}
+	if len(staleAbstracts) > 0 {
+		fmt.Printf("🔴 STILL IN ABSTRACTS INDEX: %d  (reconcile did not clear them)\n", len(staleAbstracts))
+	}
 
-	if len(stillPresent) > 0 || len(stale) > 0 || len(failed) > 0 {
+	if len(stillPresent) > 0 || len(companionStillPresent) > 0 ||
+		len(stale) > 0 || len(staleAbstracts) > 0 || len(failed) > 0 {
 		fmt.Println("\nReview required — the run did not converge.")
 		os.Exit(1)
 	}
+
 	fmt.Println("\nAll deletions verified: objects gone from R2, entries gone from the catalog,")
 	fmt.Println("catalog rebuilt and written back to R2.")
 }
@@ -362,7 +426,7 @@ func rowFor(rowOf map[string]int, fn string) int {
 	return rowOf[fn]
 }
 
-func buildR2() (*storage.Client, *catalog.Store) {
+func buildR2() (*storage.Client, *catalog.Store, *abstracts.Store) {
 	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY"), "")),
@@ -374,9 +438,12 @@ func buildR2() (*storage.Client, *catalog.Store) {
 		o.BaseEndpoint = aws.String("https://" + os.Getenv("R2_ACCOUNT_ID") + ".r2.cloudflarestorage.com")
 	})
 	c := storage.NewClient(s3c, os.Getenv("R2_BUCKET_NAME"))
-	// No onMissing hook: the CLI cannot start a crawl itself, and a
-	// missing catalog here means something is wrong worth reporting.
-	return c, catalog.NewStore(c, cache.NewCatalogCache())
+	// No onMissing hooks: the CLI cannot start a crawl itself, and a
+	// missing catalogue or index here means something is wrong worth
+	// reporting rather than silently rebuilding.
+	return c,
+		catalog.NewStore(c, cache.NewCatalogCache()),
+		abstracts.NewStore(c, cache.NewCatalogCache())
 }
 
 // objectExists reports whether the key is present in R2. A NotFound

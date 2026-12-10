@@ -6,9 +6,9 @@
   // auto-clears it if the session has expired.
   import { authClient } from '../lib/authClient';
   // Catalog source for the editable-field whitelist (see below).
-  import { getCachedCatalog } from '../lib/catalogStore';
- 
-   type Props = {
+  import { getCachedCatalog, clearCatalogMemoryCache } from '../lib/catalogStore';
+
+  type Props = {
     track: any | null;
     onClose?: () => void;
     apiBase?: string;
@@ -19,6 +19,17 @@
   let isSaving = $state(false);
   let isSaved = $state(false);
   let errorMessage = $state('');
+  
+  // STT (transcript) panel state. Separate from the metadata save state
+  // because the two operations are independent: saving metadata does not
+  // touch the transcript, and uploading/removing the transcript does not
+  // touch descriptive metadata.
+  let isUploadingSTT = $state(false);
+  let isSTTFilePicked = $state(false);
+  let pendingSTTFile: File | null = $state(null);
+  let sttError = $state('');
+  let sttMessage = $state('');
+  let sttFileInput: HTMLInputElement | undefined = $state();
 
   $effect(() => {
     if (track) {
@@ -62,8 +73,37 @@
   // hash is server-managed identity (the OPFS content key). 'audio-hash'
   // stays: the Copy-Over-Self update must preserve the fingerprint or
   // duplicate detection breaks.
+  //
+  // SERVER_MANAGED_FIELDS lists every field that must never be included in
+  // the metadata save payload because it is owned by the system, not the
+  // admin.
+  //
+  // Originals:
+  //   filename — the object key (also travels in the envelope, not the body)
+  //   hash     — the R2 ETag (server observes it, never authors it)
+  //
+  // Companion tier (Step 5b added these to the schema; Step 5f is the first
+  // editor change after they exist on every catalogue track):
+  //   stt-hash      — SHA-256 of the canonical .stt.json.gz
+  //   slim-hash     — SHA-256 of the derived .slim.json.gz
+  //   abstract-hash — SHA-256 of the abstract text
+  //   stt-reviewed  — "true" / "false" review flag
+  //
+  // The server's updateMetadataHandler already rejects these four fields
+  // (defence in depth), but excluding them here is the first line: it keeps
+  // the save payload clean of any field the admin can never edit, and makes
+  // the contract explicit at the exact place a future change is most likely
+  // to touch.
 
-  const SERVER_MANAGED_FIELDS = new Set(['filename', 'hash']);
+  const SERVER_MANAGED_FIELDS = new Set([
+    'filename',
+    'hash',
+    'stt-hash',
+    'slim-hash',
+    'abstract-hash',
+    'stt-reviewed',
+    'abstract',
+  ]);
 
   function deriveEditableFields(catalogTracks: any[]): string[] {
     const fieldSet = new Set<string>();
@@ -154,6 +194,147 @@
       isSaving = false;
     }
   }
+
+  // ─── Transcripft (STT) handlers ───
+  //
+  // These call the dedicated companion endpoints, not updateMetadata.
+  // The endpoints own the full validation, projection, and R2 writes
+  // (Step 5b), so the browser side is a thin caller exactly like
+  // /api/upload-track and /api/update-metadata already are.
+
+    async function handleSTTFileChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0] ?? null;
+    sttError = '';
+    sttMessage = '';
+
+    if (!file) {
+      pendingSTTFile = null;
+      isSTTFilePicked = false;
+      return;
+    }
+
+    // Block identical re-uploads by comparing SHA-256 against track['stt-hash'].
+    if (track?.['stt-hash'] && globalThis.crypto?.subtle) {
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const hex = Array.from(new Uint8Array(digest))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+      if (hex === track['stt-hash']) {
+        pendingSTTFile = null;
+        isSTTFilePicked = false;
+        sttMessage = 'This exact transcript is already published (unchanged) — nothing to upload.';
+        return;
+      }
+    }
+
+    pendingSTTFile = file;
+    isSTTFilePicked = true;
+  }
+
+  async function handleUploadSTT() {
+    if (!pendingSTTFile || !track) return;
+    isUploadingSTT = true;
+    sttError = '';
+    sttMessage = '';
+
+    try {
+      const formData = new FormData();
+      formData.append('sttFile', pendingSTTFile);
+      formData.append('filename', track.filename);
+      // NOTE: do NOT set Content-Type — the browser adds the multipart
+      // boundary. authClient.fetch must pass FormData through unchanged
+      // (it does for the existing /api/upload-track path in
+      // UploadManager.svelte, so the same contract applies here).
+
+      const response = await authClient.fetch(`${apiBase}/api/upload-stt`, {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const text = await response.text().catch(() => '');
+        if (response.status === 401) {
+          authClient.clearToken();
+          sttError = 'Session expired — sign in again, then retry the upload.';
+        } else {
+          sttError = `Upload failed (${response.status}${text ? `: ${text}` : ''})`;
+        }
+        return;
+      }
+
+      const data = await response.json();
+
+      if (data.status === 'success') {
+        const warn = Array.isArray(data.warnings) && data.warnings.length
+          ? `  ⚠ ${data.warnings.join('; ')}`
+          : '';
+        sttMessage = `Transcript uploaded (${data.blocks} blocks).${warn}`;
+        if (sttFileInput) sttFileInput.value = '';
+        pendingSTTFile = null;
+        isSTTFilePicked = false;
+        // Force the parent's cached catalogue to re-fetch on next use.
+        clearCatalogMemoryCache();
+      } else if (data.status === 'partial') {
+        sttError = data.detail || 'Partial upload — refresh and retry to complete.';
+        clearCatalogMemoryCache();
+      } else {
+        sttError = `Unknown response status: ${data.status ?? '(missing)'}`;
+      }
+    } catch (err: unknown) {
+      sttError = err instanceof Error ? err.message : 'Upload failed';
+    } finally {
+      isUploadingSTT = false;
+    }
+  }
+
+  async function handleRemoveSTT() {
+    if (!track) return;
+    const confirmed = confirm(
+      `Remove the transcript for:\n\n"${track.filename}"\n\n` +
+      `The MP3 and its descriptive metadata are kept. The transcript and ` +
+      `abstract will be removed from the catalogue and the abstract index.`
+    );
+    if (!confirmed) return;
+
+    isUploadingSTT = true;
+    sttError = '';
+    sttMessage = '';
+
+    try {
+      const response = await authClient.fetch(`${apiBase}/api/delete-stt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: track.filename }),
+      });
+
+      if (!response.ok) {
+        if (response.status === 401) {
+          authClient.clearToken();
+          sttError = 'Session expired — sign in again, then retry the removal.';
+        } else {
+          sttError = `Remove failed (${response.status})`;
+        }
+        return;
+      }
+
+      const data = await response.json();
+      if (data.status === 'success') {
+        sttMessage = 'Transcript removed.';
+        clearCatalogMemoryCache();
+      } else if (data.status === 'partial') {
+        sttError = data.detail || 'Partial removal — refresh and retry to complete.';
+        clearCatalogMemoryCache();
+      } else {
+        sttError = `Unknown response status: ${data.status ?? '(missing)'}`;
+      }
+    } catch (err: unknown) {
+      sttError = err instanceof Error ? err.message : 'Remove failed';
+    } finally {
+      isUploadingSTT = false;
+    }
+  }
+
 </script>
 
 {#if track}
@@ -163,10 +344,102 @@
     <!-- SHARED COMPONENT -->
       <div class="flex-1 overflow-y-auto pr-2">
       <MetadataForm 
-        bind:metadata={editableMetadata} 
-        hiddenFields={['id', 'hash', 'audio-hash']}
-        readonlyFields={['filename']}
+        bind:metadata={editableMetadata}
+        hiddenFields={['id', 'hash', 'audio-hash', 'stt-hash', 'slim-hash', 'abstract-hash', 'stt-reviewed']}
+        readonlyFields={['filename', 'abstract']}
       />
+    </div>
+
+    <!-- ─── Transcript (STT) panel ───
+         Read-only display of the four companion fields plus upload /
+         replace / remove controls for the canonical pack. All four
+         companion keys are in the catalogue on every track: empty
+         string means "no transcript", non-empty means one is published.
+    -->
+    <div class="mt-4 p-3 bg-slate-900/60 border border-slate-700 rounded text-xs shrink-0">
+      <h4 class="text-sm font-bold text-cyan-400 mb-2">Transcript</h4>
+
+      {#if track['stt-hash']}
+        <!-- Existing transcript: show the short identity + controls -->
+        <div class="grid grid-cols-[7rem_1fr] gap-x-2 gap-y-1 text-slate-400 mb-2">
+          <span>STT hash</span><span class="font-mono text-slate-300">{track['stt-hash'].substring(0, 16)}…</span>
+          <span>Slim hash</span><span class="font-mono text-slate-300">{(track['slim-hash'] ?? '').substring(0, 16)}{#if track['slim-hash']}…{/if}</span>
+          <span>Abstract</span>
+          <span class="text-slate-300">
+            {#if track['abstract-hash']}
+              present ({(track['abstract-hash']).substring(0, 16)}…)
+            {:else}
+              none
+            {/if}
+          </span>
+          <span>Review</span>
+          <span>
+            {#if track['stt-reviewed'] === 'true'}
+              <span class="text-green-400">Reviewed</span>
+            {:else if track['stt-reviewed'] === 'false'}
+              <span class="text-yellow-400">Unreviewed</span>
+            {:else}
+              <span class="text-slate-500">(unknown)</span>
+            {/if}
+          </span>
+        </div>
+
+        <div class="flex gap-2 mt-2">
+          <input
+            type="file"
+            accept=".stt.json,application/json"
+            onchange={handleSTTFileChange}
+            bind:this={sttFileInput}
+            disabled={isUploadingSTT}
+            class="block text-xs text-slate-400 file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-cyan-500 file:text-slate-900 hover:file:bg-cyan-400 cursor-pointer flex-1"
+          />
+          {#if isSTTFilePicked}
+            <button
+              onclick={handleUploadSTT}
+              disabled={isUploadingSTT}
+              class="bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-900 font-bold py-1 px-3 rounded text-xs shrink-0"
+            >
+              {isUploadingSTT ? '…' : 'Replace'}
+            </button>
+          {/if}
+          <button
+            onclick={handleRemoveSTT}
+            disabled={isUploadingSTT}
+            class="bg-red-900/60 hover:bg-red-800 text-red-200 font-bold py-1 px-3 rounded text-xs shrink-0"
+          >
+            Remove
+          </button>
+        </div>
+      {:else}
+        <!-- No transcript: prompt the admin to add one -->
+        <p class="text-slate-500 italic mb-2">No transcript published.</p>
+        <div class="flex gap-2">
+          <input
+            type="file"
+            accept=".stt.json,application/json"
+            onchange={handleSTTFileChange}
+            bind:this={sttFileInput}
+            disabled={isUploadingSTT}
+            class="block text-xs text-slate-400 file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-cyan-500 file:text-slate-900 hover:file:bg-cyan-400 cursor-pointer flex-1"
+          />
+          {#if isSTTFilePicked}
+            <button
+              onclick={handleUploadSTT}
+              disabled={isUploadingSTT}
+              class="bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-900 font-bold py-1 px-3 rounded text-xs shrink-0"
+            >
+              {isUploadingSTT ? '…' : 'Upload'}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if sttError}
+        <p class="mt-2 text-xs text-red-400">❌ {sttError}</p>
+      {/if}
+      {#if sttMessage}
+        <p class="mt-2 text-xs text-cyan-400">{sttMessage}</p>
+      {/if}
     </div>
 
     <div class="mt-6 flex gap-4 shrink-0">

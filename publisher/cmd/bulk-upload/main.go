@@ -29,6 +29,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/joho/godotenv"
 
+	"github.com/mikebarb/labriideas-publisher/pkg/abstracts"
 	"github.com/mikebarb/labriideas-publisher/pkg/cache"
 	"github.com/mikebarb/labriideas-publisher/pkg/catalog"
 	"github.com/mikebarb/labriideas-publisher/pkg/csvio"
@@ -37,18 +38,39 @@ import (
 	"github.com/mikebarb/labriideas-publisher/pkg/params"
 	"github.com/mikebarb/labriideas-publisher/pkg/schema"
 	"github.com/mikebarb/labriideas-publisher/pkg/storage"
+	"github.com/mikebarb/labriideas-publisher/pkg/stt"
 )
+
+// companionWork is one row's STT publication decision, resolved during
+// pre-flight so nothing touches R2 before the confirmation gate.
+//
+// Prepared holds the fully validated, hashed, and gzipped payload —
+// everything three R2 PUTs need, plus the four catalog fields and the
+// abstract text. Skip means "already in R2 at this content" and the
+// publication phase can elide every network call.
+type companionWork struct {
+	Filename string
+	Action   string                 // "NEW", "UPDATE", "SKIP" for the plan display
+	Skip     bool                   // catalog stt-hash matches the disk hash
+	Prepared *stt.PreparedCompanion // validated, hashed, gzipped
+}
 
 // preflightResult is the plan decided BEFORE any write happens.
 type preflightResult struct {
-	// Workable records will be processed.
 	Workable []diff.BatchResult
-	// Excluded records cannot be processed: no source file, unreadable
-	// file, or duplicate audio. They are reported, never attempted.
 	Excluded []exclusion
-	// Hashes caches the audio-hash computed during pre-flight, keyed by
-	// filename, so the apply phase does not re-read the file.
-	Hashes map[string]string
+	Hashes   map[string]string
+
+	// Companions is keyed by the MP3 filename (the row identity), not
+	// the pack filename: everything downstream operates on the track.
+	// A row with no local <stem>.stt.json simply has no entry here.
+	Companions map[string]companionWork
+
+	// CompanionProblems are pack-level problems that do NOT prevent the
+	// row itself from being processed. They are reported alongside the
+	// row-level Excluded list so a bad pack is visible without being
+	// silently dropped. The row's metadata changes still apply.
+	CompanionProblems []exclusion
 }
 
 // exclusion records a row that will not be processed, and why.
@@ -135,7 +157,7 @@ func main() {
 
 	ctx := context.Background()
 
-	client, store := buildClient()
+	client, store, abstractsStore := buildClient()
 
 	if !*skipSchema {
 		checkServerSchema(*apiBase)
@@ -190,76 +212,82 @@ func main() {
 	// apply phase then iterates only the workable set, so an excluded
 	// row can never fail late in a long run.
 	hashCache := media.NewHashCache()
-	pf := preflightResult{Hashes: make(map[string]string)}
+	pf := preflightResult{
+		Hashes:     make(map[string]string),
+		Companions: make(map[string]companionWork),
+	}
 
 	// The hash index starts from the catalog: an existing track's
 	// audio-hash blocks a new upload of identical audio.
 	hashIndex := buildAudioHashIndex(index)
 
-	// the source-file index — the disk's actual names, read once.
-	// Every file decision below compares against these exact strings.
 	sourceFiles, err := buildSourceFileIndex(*root)
 	if err != nil {
 		log.Fatalf("cannot read MP3 dir %s: %v", *root, err)
 	}
-	log.Printf("MP3 dir contains %d file(s)", len(sourceFiles))
+	log.Printf("MP3 dir contains %d MP3 file(s)", len(sourceFiles))
+
+	companionFiles, err := buildCompanionFileIndex(*root)
+	if err != nil {
+		log.Fatalf("cannot read companion dir %s: %v", *root, err)
+	}
+	log.Printf("MP3 dir contains %d .stt.json file(s)", len(companionFiles))
 
 	for _, r := range results {
-		if r.Outcome != diff.OutcomeNew {
-			// Updates and skips need no local file.
-			pf.Workable = append(pf.Workable, r)
-			continue
-		}
-
 		row := parsed.RowNumber(r.Filename)
 
-		// File lookup is a case-sensitive string comparison against the
-		// directory listing — steps 1–4 of the agreed rule: find the
-		// file, read its actual name, compare exactly, accept only on
-		// a true match. NTFS would resolve any case; this check never
-		// asks it to.
-		if _, ok := sourceFiles[r.Filename]; !ok {
-			// Distinguish "absent" from "case mismatch" so the report
-			// names the disk's version of the name and the fix is
-			// obvious (correct the CSV, or rename the file).
-			reason := "no source file in " + *root
-			for disk := range sourceFiles {
-				if strings.EqualFold(disk, r.Filename) {
-					reason = fmt.Sprintf("case mismatch: disk has %q", disk)
-					break
+		// NEW rows require the MP3 on disk; UPDATE/SKIP rows do not.
+		// Companion discovery is independent of both: a local
+		// <stem>.stt.json is worth publishing even when the MP3 is
+		// already in R2 and not staged locally.
+		if r.Outcome == diff.OutcomeNew {
+			if _, ok := sourceFiles[r.Filename]; !ok {
+				reason := "no source file in " + *root
+				for disk := range sourceFiles {
+					if strings.EqualFold(disk, r.Filename) {
+						reason = fmt.Sprintf("case mismatch: disk has %q", disk)
+						break
+					}
 				}
+				pf.Excluded = append(pf.Excluded, exclusion{
+					Filename: r.Filename, Row: row, Reason: reason,
+				})
+				continue
 			}
-			pf.Excluded = append(pf.Excluded, exclusion{
-				Filename: r.Filename, Row: row,
-				Reason: reason,
-			})
-			continue
+
+			srcPath := filepath.Join(*root, r.Filename)
+			hash, _, err := hashCache.Hash(srcPath)
+			if err != nil {
+				pf.Excluded = append(pf.Excluded, exclusion{
+					Filename: r.Filename, Row: row,
+					Reason: "audio-hash failed: " + err.Error(),
+				})
+				continue
+			}
+
+			if dupOf, isDup := hashIndex[hash]; isDup {
+				pf.Excluded = append(pf.Excluded, exclusion{
+					Filename: r.Filename, Row: row,
+					Reason: "duplicate audio of " + dupOf,
+				})
+				continue
+			}
+
+			hashIndex[hash] = r.Filename
+			pf.Hashes[r.Filename] = hash
 		}
 
-		// Exact match confirmed: the disk name IS the CSV name, so this
-		// path is correct by construction.
-		srcPath := filepath.Join(*root, r.Filename)
-
-		hash, _, err := hashCache.Hash(srcPath)
-		if err != nil {
-			pf.Excluded = append(pf.Excluded, exclusion{
-				Filename: r.Filename, Row: row,
-				Reason: "audio-hash failed: " + err.Error(),
-			})
-			continue
+		// Companion decision. Runs for every row that survived the
+		// NEW-only gates: a pack can be published for an existing MP3
+		// just as readily as for a brand-new one.
+		work, prob := classifyCompanion(r.Filename, *root, companionFiles, index, pf.Hashes)
+		if prob != nil {
+			prob.Row = row
+			pf.CompanionProblems = append(pf.CompanionProblems, *prob)
+		} else if work != nil {
+			pf.Companions[r.Filename] = *work
 		}
 
-		if dupOf, isDup := hashIndex[hash]; isDup {
-			pf.Excluded = append(pf.Excluded, exclusion{
-				Filename: r.Filename, Row: row,
-				Reason: "duplicate audio of " + dupOf,
-			})
-			continue
-		}
-
-		// Register now, so a duplicate WITHIN this CSV is caught too.
-		hashIndex[hash] = r.Filename
-		pf.Hashes[r.Filename] = hash
 		pf.Workable = append(pf.Workable, r)
 	}
 
@@ -271,6 +299,7 @@ func main() {
 	// the two lists by hand. The plan is the workable set; the
 	// exclusion report is its complement.
 	for _, r := range pf.Workable {
+		work, hasComp := pf.Companions[r.Filename]
 		switch r.Outcome {
 		case diff.OutcomeNew:
 			say("  Row %-5d%-9s%s\n", parsed.RowNumber(r.Filename), "NEW", r.Filename)
@@ -278,6 +307,22 @@ func main() {
 		case diff.OutcomeUpdate:
 			say("  Row %-5d%-9s%s\n", parsed.RowNumber(r.Filename), "UPDATE", r.Filename)
 			say("%s", renderChanges(index[r.Filename], r.Diff))
+		case diff.OutcomeSkip:
+			if hasComp && !work.Skip {
+				say("  Row %-5d%-9s%s\n", parsed.RowNumber(r.Filename), "SKIP", r.Filename)
+			}
+		}
+		if hasComp && !work.Skip {
+			warnSuffix := ""
+			if len(work.Prepared.Warnings) > 0 {
+				warnSuffix = fmt.Sprintf("  ⚠ %s", strings.Join(work.Prepared.Warnings, "; "))
+			}
+			say("             companion  %-6s stt %s  slim %s  abstract %s%s\n",
+				work.Action,
+				firstN(work.Prepared.STTHash, 8),
+				firstN(work.Prepared.SlimHash, 8),
+				hashOrDash(work.Prepared.AbstractHash),
+				warnSuffix)
 		}
 	}
 
@@ -287,6 +332,17 @@ func main() {
 		for i, e := range pf.Excluded {
 			if i >= 20 {
 				say("    … and %d more\n", len(pf.Excluded)-20)
+				break
+			}
+			say("    Row %-5d%-45s %s\n", e.Row, e.Filename, e.Reason)
+		}
+	}
+
+	if len(pf.CompanionProblems) > 0 {
+		say("\n⚠️  COMPANION PROBLEMS — these rows will still upload metadata, but their STT will NOT be published (%d):\n", len(pf.CompanionProblems))
+		for i, e := range pf.CompanionProblems {
+			if i >= 20 {
+				say("    … and %d more\n", len(pf.CompanionProblems)-20)
 				break
 			}
 			say("    Row %-5d%-45s %s\n", e.Row, e.Filename, e.Reason)
@@ -311,11 +367,32 @@ func main() {
 	}
 	nExcluded := len(pf.Excluded)
 
+	nCompNew, nCompUpd, nCompSkip := 0, 0, 0
+	for _, w := range pf.Companions {
+		switch w.Action {
+		case "NEW":
+			nCompNew++
+		case "UPDATE":
+			nCompUpd++
+		case "SKIP":
+			nCompSkip++
+		}
+	}
+
 	say("\n=== DIFFING RESULTS ===\n")
 	say("🟢 NEW (To Upload):      %d\n", nNew)
 	say("🟡 CHANGED (To Update):  %d\n", nUpd)
 	say("⚪ UNCHANGED (Skip):     %d\n", nSkip)
 	say("⛔ EXCLUDED (not run):   %d\n", nExcluded)
+	if len(pf.CompanionProblems) > 0 {
+		say("⚠️  COMPANION PROBLEMS:  %d\n", len(pf.CompanionProblems))
+	}
+	if nCompNew+nCompUpd+nCompSkip > 0 {
+		say("\n=== COMPANION (STT) ===\n")
+		say("🟢 STT NEW:              %d\n", nCompNew)
+		say("🟡 STT CHANGED:          %d\n", nCompUpd)
+		say("⚪ STT UNCHANGED:        %d\n", nCompSkip)
+	}
 	if len(orphans) > 0 {
 		say("🔵 ORPHANS (report only): %d\n", len(orphans))
 	}
@@ -346,25 +423,88 @@ func main() {
 	patches := make(map[string]catalog.TrackPatch, nUpd)
 	var inserts []catalog.NewTrack
 	var failed []string
+	var abstractsUpserts []abstracts.Entry
+	var abstractsRemoves []string
 
 	actioned := 0
 	actionTotal := nNew + nUpd
 
+	// Companion actions get their own counter so the log reads cleanly
+	// even when a SKIP row is doing STT work.
+	companionActioned := 0
+	companionTotal := nCompNew + nCompUpd
+
 	for _, r := range pf.Workable {
 		row := parsed.RowNumber(r.Filename)
+		work, hasComp := pf.Companions[r.Filename]
 
 		switch r.Outcome {
 		case diff.OutcomeSkip:
-			continue
+			// Metadata has nothing to change; a pack may still need
+			// publishing (STT was added or replaced since the last run).
+			if !hasComp || work.Skip {
+				continue
+			}
+			companionActioned++
+			log.Printf("[comp %d/%d] %s %s",
+				companionActioned, companionTotal, work.Action, r.Filename)
+
+			if err := uploadCompanionObjects(ctx, client, work.Prepared); err != nil {
+				log.Printf("[comp %d/%d] FAILED %s: %v",
+					companionActioned, companionTotal, r.Filename, err)
+				failed = append(failed, r.Filename)
+				continue
+			}
+			if err := client.UpdateMetadata(ctx, r.Filename, work.Prepared.UpdateMetadataChanges()); err != nil {
+				log.Printf("[comp %d/%d] METADATA FAILED %s: %v",
+					companionActioned, companionTotal, r.Filename, err)
+				failed = append(failed, r.Filename)
+				continue
+			}
+			cv, cd := work.Prepared.CatalogPatch()
+			patches[r.Filename] = catalog.TrackPatch{
+				CompanionValues:  cv,
+				CompanionDeletes: cd,
+			}
+			if work.Prepared.AbstractHash != "" {
+				abstractsUpserts = append(abstractsUpserts, abstracts.Entry{
+					Filename:     r.Filename,
+					Abstract:     work.Prepared.Slim.Abstract,
+					AbstractHash: work.Prepared.AbstractHash,
+				})
+			} else {
+				abstractsRemoves = append(abstractsRemoves, r.Filename)
+			}
 
 		case diff.OutcomeUpdate:
 			actioned++
+
 			merged := make(map[string]string, len(r.Diff.Values)+len(r.Diff.Deletes))
 			for k, v := range r.Diff.Values {
 				merged[k] = v
 			}
 			for _, k := range r.Diff.Deletes {
 				merged[k] = ""
+			}
+
+			var cv map[string]string
+			var cd []string
+			if hasComp && !work.Skip {
+				companionActioned++
+				log.Printf("[comp %d/%d] %s %s",
+					companionActioned, companionTotal, work.Action, r.Filename)
+				if err := uploadCompanionObjects(ctx, client, work.Prepared); err != nil {
+					log.Printf("[comp %d/%d] FAILED %s: %v",
+						companionActioned, companionTotal, r.Filename, err)
+					failed = append(failed, r.Filename)
+					continue
+				}
+				// Fold companion metadata into the same copy-over-self
+				// that carries CSV changes: one R2 write for the row.
+				for k, v := range work.Prepared.UpdateMetadataChanges() {
+					merged[k] = v
+				}
+				cv, cd = work.Prepared.CatalogPatch()
 			}
 
 			log.Printf("[%d/%d] Row %-5d UPDATE  %s",
@@ -377,19 +517,28 @@ func main() {
 				continue
 			}
 			patches[r.Filename] = catalog.TrackPatch{
-				Values:  r.Diff.Values,
-				Deletes: r.Diff.Deletes,
+				Values:           r.Diff.Values,
+				Deletes:          r.Diff.Deletes,
+				CompanionValues:  cv,
+				CompanionDeletes: cd,
+			}
+
+			if hasComp && !work.Skip {
+				if work.Prepared.AbstractHash != "" {
+					abstractsUpserts = append(abstractsUpserts, abstracts.Entry{
+						Filename:     r.Filename,
+						Abstract:     work.Prepared.Slim.Abstract,
+						AbstractHash: work.Prepared.AbstractHash,
+					})
+				} else {
+					abstractsRemoves = append(abstractsRemoves, r.Filename)
+				}
 			}
 
 		case diff.OutcomeNew:
 			actioned++
 			srcPath := filepath.Join(*root, r.Filename)
-
-			// The hash came from the pre-flight cache — no second read.
 			audioHash := pf.Hashes[r.Filename]
-
-			log.Printf("[%d/%d] Row %-5d UPLOAD  %s",
-				actioned, actionTotal, row, r.Filename)
 
 			values := make(map[string]string)
 			if rowIdx := findRow(parsed, r.Filename); rowIdx >= 0 {
@@ -401,6 +550,34 @@ func main() {
 			}
 			values["audio-hash"] = audioHash
 
+			skipPublish := false
+			if hasComp && !work.Skip {
+				companionActioned++
+				log.Printf("[comp %d/%d] %s %s",
+					companionActioned, companionTotal, work.Action, r.Filename)
+				// Publish the canonical object and the slim BEFORE the
+				// MP3. If the MP3 upload then fails, the two companion
+				// objects sit at their derived keys with no MP3 metadata
+				// pointing at them — safe and reconciliable, because the
+				// next run re-uploads them idempotently.
+				if err := uploadCompanionObjects(ctx, client, work.Prepared); err != nil {
+					log.Printf("[comp %d/%d] FAILED %s: %v",
+						companionActioned, companionTotal, r.Filename, err)
+					failed = append(failed, r.Filename)
+					skipPublish = true
+				} else {
+					for k, v := range work.Prepared.CreateMetadataValues() {
+						values[k] = v
+					}
+				}
+			}
+			if skipPublish {
+				continue
+			}
+
+			log.Printf("[%d/%d] Row %-5d UPLOAD  %s",
+				actioned, actionTotal, row, r.Filename)
+
 			etag, err := uploadNewFile(ctx, client, r.Filename, srcPath, values)
 			if err != nil {
 				log.Printf("[%d/%d] Row %-5d FAILED  %s: %v",
@@ -411,6 +588,18 @@ func main() {
 			inserts = append(inserts, catalog.NewTrack{
 				Filename: r.Filename, Hash: etag, Values: values,
 			})
+
+			if hasComp && !work.Skip {
+				if work.Prepared.AbstractHash != "" {
+					abstractsUpserts = append(abstractsUpserts, abstracts.Entry{
+						Filename:     r.Filename,
+						Abstract:     work.Prepared.Slim.Abstract,
+						AbstractHash: work.Prepared.AbstractHash,
+					})
+				} else {
+					abstractsRemoves = append(abstractsRemoves, r.Filename)
+				}
+			}
 		}
 	}
 
@@ -429,6 +618,26 @@ func main() {
 		}
 	} else {
 		say("\nNo catalog changes needed.\n")
+	}
+
+	// ── 6b. One abstract-index write for the whole run ──────
+	//
+	// Runs even when the catalog write FAILED, because the two-tiers
+	// are architecturally independent: the abstract index is derived
+	// from companion material, not from the catalogue, so a failed
+	// catalogue write does not invalidate the abstract data. The next
+	// server-side reconcile will re-derive the catalogue from R2 and
+	// pick up the same companion fields anyway.
+	if len(abstractsUpserts) > 0 || len(abstractsRemoves) > 0 {
+		report, err := abstractsStore.ApplyChanges(ctx, abstractsUpserts, abstractsRemoves)
+		if err != nil {
+			log.Printf("ABSTRACTS WRITE FAILED: %v", err)
+			log.Printf("R2 objects and catalog are updated but the abstracts " +
+				"index is stale. Trigger a regeneration (start the server, or " +
+				"POST /api/start-crawl) to rebuild it.")
+		} else if report != nil {
+			say("Abstracts: %d upserted, %d removed\n", report.Upserted, report.Removed)
+		}
 	}
 
 	// ── 7. Summary ───────────────────────────────────────────
@@ -469,6 +678,11 @@ func main() {
 	}
 
 	// ── 8. Exit code ─────────────────────────────────────────
+	// A companion problem (bad pack, case mismatch, hash conflict) is a
+	// data warning, not a row failure: the row was processed, its pack
+	// was not. Treat it as exit 1 (data problems) so a CI run cannot
+	// quietly ignore it.
+
 	// 0 = everything requested was processed
 	// 1 = completed, but some rows were excluded (data problems)
 	// 2 = completed, but some rows failed at runtime
@@ -485,6 +699,9 @@ func main() {
 		} else {
 			code = 2
 		}
+	}
+	if len(pf.CompanionProblems) > 0 && code == 0 {
+		code = 1
 	}
 	if code != 0 {
 		os.Exit(code)
@@ -538,7 +755,132 @@ func buildSourceFileIndex(dir string) (map[string]struct{}, error) {
 	return idx, nil
 }
 
-func buildClient() (*storage.Client, *catalog.Store) {
+// buildCompanionFileIndex scans the source directory once for .stt.json
+// files, returning names exactly as stored on disk (case is the disk's
+// case). Uses the exact-case lookup rule from P9: NTFS would resolve a
+// case mismatch silently, so every companion match is a string compare
+// against a name we read from the directory listing, never os.Stat.
+func buildCompanionFileIndex(dir string) (map[string]struct{}, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	idx := make(map[string]struct{}, len(entries)/4+1)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".stt.json") {
+			idx[e.Name()] = struct{}{}
+		}
+	}
+	return idx, nil
+}
+
+// classifyCompanion resolves one row's companion decision.
+//
+//   - (nil, nil):             no local <stem>.stt.json — silent, no work
+//   - (nil, *exclusion):      local pack exists but cannot be published
+//     (validation, case mismatch, hash conflict) —
+//     the row still proceeds without companion
+//   - (*companionWork, nil):  publish (or skip) the pack
+//
+// Expected audio-hash comes from pf.Hashes for NEW tracks and from the
+// catalog's existing entry for UPDATE/SKIP tracks, so the pack's
+// recorded audio hash is always cross-checked against the file we are
+// actually publishing (or against the one already there). A mismatch is
+// a hard reject of the companion, never of the row.
+func classifyCompanion(
+	filename string,
+	root string,
+	companionFiles map[string]struct{},
+	index map[string]map[string]string,
+	newHashes map[string]string,
+) (*companionWork, *exclusion) {
+	localName, err := stt.LocalSTTFilename(filename)
+	if err != nil {
+		return nil, nil // filename isn't <stem>.mp3: not a row we recognise
+	}
+
+	if _, present := companionFiles[localName]; !present {
+		// Offer a case-mismatch diagnostic so the operator sees why a
+		// pack they know exists was silently ignored.
+		for disk := range companionFiles {
+			if strings.EqualFold(disk, localName) {
+				return nil, &exclusion{
+					Filename: filename,
+					Reason:   fmt.Sprintf("companion case mismatch: disk has %q", disk),
+				}
+			}
+		}
+		return nil, nil
+	}
+
+	packPath := filepath.Join(root, localName)
+	raw, err := os.ReadFile(packPath)
+	if err != nil {
+		return nil, &exclusion{
+			Filename: filename,
+			Reason:   "read companion failed: " + err.Error(),
+		}
+	}
+
+	// Expected audio hash for the hard-reject pairing check.
+	expectedAudioHash := ""
+	if h, ok := newHashes[filename]; ok {
+		expectedAudioHash = h
+	} else if row, ok := index[filename]; ok {
+		expectedAudioHash = row["audio-hash"]
+	}
+	// A missing or empty audio hash means "don't know yet"; the check
+	// inside stt.PrepareUpload is then a no-op, which is the correct
+	// behaviour when neither side has a fingerprint.
+
+	pc, err := stt.PrepareUpload(raw, filename, expectedAudioHash)
+	if err != nil {
+		return nil, &exclusion{
+			Filename: filename,
+			Reason:   "companion rejected: " + err.Error(),
+		}
+	}
+
+	action := "NEW"
+	skip := false
+	if row, ok := index[filename]; ok {
+		existing := row["stt-hash"]
+		if existing == pc.STTHash {
+			action = "SKIP"
+			skip = true
+		} else if existing != "" {
+			action = "UPDATE" // replacing an existing companion
+		}
+		// else: leaves action "NEW" — first-time companion for an existing track
+	}
+
+	return &companionWork{
+		Filename: filename,
+		Action:   action,
+		Skip:     skip,
+		Prepared: pc,
+	}, nil
+}
+
+// uploadCompanionObjects PUTs the two R2 objects for one companion.
+// Idempotent at fixed keys: re-running after a partial failure simply
+// overwrites the object with identical bytes. Both use PutObjectBytes
+// which sets application/gzip, matching catalog.json.gz and
+// abstracts.json.gz exactly.
+func uploadCompanionObjects(ctx context.Context, client *storage.Client, pc *stt.PreparedCompanion) error {
+	if err := client.PutObjectBytes(ctx, pc.STTKey, pc.STTGz); err != nil {
+		return fmt.Errorf("PUT %s: %w", pc.STTKey, err)
+	}
+	if err := client.PutObjectBytes(ctx, pc.SlimKey, pc.SlimGz); err != nil {
+		return fmt.Errorf("PUT %s: %w", pc.SlimKey, err)
+	}
+	return nil
+}
+
+func buildClient() (*storage.Client, *catalog.Store, *abstracts.Store) {
 	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY"), "")),
@@ -550,10 +892,12 @@ func buildClient() (*storage.Client, *catalog.Store) {
 		o.BaseEndpoint = aws.String("https://" + os.Getenv("R2_ACCOUNT_ID") + ".r2.cloudflarestorage.com")
 	})
 	client := storage.NewClient(s3c, os.Getenv("R2_BUCKET_NAME"))
-	// No onMissing hook: the CLI cannot start a crawl. It reports
-	// ErrCatalogMissing so the operator can start the server instead.
-	store := catalog.NewStore(client, cache.NewCatalogCache())
-	return client, store
+	// No onMissing hook on either store: the CLI cannot start a crawl.
+	// It reports ErrCatalogMissing / ErrAbstractsMissing so the operator
+	// can start the server instead.
+	return client,
+		catalog.NewStore(client, cache.NewCatalogCache()),
+		abstracts.NewStore(client, cache.NewCatalogCache())
 }
 
 func loadCatalogIndex(ctx context.Context, store *catalog.Store) (map[string]map[string]string, error) {
@@ -737,4 +1081,18 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func firstN(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func hashOrDash(s string) string {
+	if s == "" {
+		return "(none)"
+	}
+	return firstN(s, 8)
 }

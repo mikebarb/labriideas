@@ -71,6 +71,14 @@ type Store struct {
 type TrackPatch struct {
 	Values  map[string]string
 	Deletes []string
+	// CompanionValues and CompanionDeletes are the companion-tier
+	// parallel. Kept separate from Values/Deletes so ApplyChanges's
+	// guard can enforce tier separation: a writable value can never
+	// arrive through CompanionValues, and vice versa. Populated by the
+	// bulk-upload STT pipeline; populated by PatchCompanion when a
+	// single-track companion write is required.
+	CompanionValues  map[string]string
+	CompanionDeletes []string
 }
 
 // NewTrack is one track to insert.
@@ -106,16 +114,34 @@ type ApplyReport struct {
 func (s *Store) ApplyChanges(ctx context.Context, patches map[string]TrackPatch, inserts []NewTrack) (*ApplyReport, error) {
 	report := &ApplyReport{}
 
-	// Guard patches against derived-field authoring.
+	// Guard patches against tier violations in all four buckets. A
+	// writable value sent through the companion bucket (or vice versa)
+	// means a caller bypassed schema filtering — always a bug.
 	for filename, p := range patches {
 		for k := range p.Values {
 			if schema.IsDerived(k) {
 				return nil, fmt.Errorf("refusing to write derived field %q (track %q)", k, filename)
 			}
+			if schema.IsCompanion(k) {
+				return nil, fmt.Errorf("refusing to write companion field %q through Values (track %q) — use CompanionValues", k, filename)
+			}
 		}
 		for _, k := range p.Deletes {
 			if schema.IsDerived(k) {
 				return nil, fmt.Errorf("refusing to delete derived field %q (track %q)", k, filename)
+			}
+			if schema.IsCompanion(k) {
+				return nil, fmt.Errorf("refusing to delete companion field %q through Deletes (track %q) — use CompanionDeletes", k, filename)
+			}
+		}
+		for k := range p.CompanionValues {
+			if !schema.IsCompanion(k) {
+				return nil, fmt.Errorf("refusing to write non-companion field %q through CompanionValues (track %q)", k, filename)
+			}
+		}
+		for _, k := range p.CompanionDeletes {
+			if !schema.IsCompanion(k) {
+				return nil, fmt.Errorf("refusing to delete non-companion field %q through CompanionDeletes (track %q)", k, filename)
 			}
 		}
 	}
@@ -168,6 +194,14 @@ func (s *Store) ApplyChanges(ctx context.Context, patches map[string]TrackPatch,
 			if schema.IsSchemaField(k) && !schema.IsDerived(k) {
 				trackMap[k] = ""
 			}
+		}
+		// Companion parallel — same load/save cycle, same dense
+		// invariant. Guard above already verified tier membership.
+		for k, v := range p.CompanionValues {
+			trackMap[k] = v
+		}
+		for _, k := range p.CompanionDeletes {
+			trackMap[k] = ""
 		}
 		matched[name] = true
 		report.Updated++
@@ -363,10 +397,16 @@ func (s *Store) PatchTrack(ctx context.Context, filename string, values map[stri
 		if schema.IsDerived(k) {
 			return false, fmt.Errorf("refusing to write derived field %q", k)
 		}
+		if schema.IsCompanion(k) {
+			return false, fmt.Errorf("refusing to write companion field %q through PatchTrack — use PatchCompanion", k)
+		}
 	}
 	for _, k := range deletes {
 		if schema.IsDerived(k) {
 			return false, fmt.Errorf("refusing to delete derived field %q", k)
+		}
+		if schema.IsCompanion(k) {
+			return false, fmt.Errorf("refusing to delete companion field %q through PatchTrack — use PatchCompanion", k)
 		}
 	}
 
@@ -418,6 +458,65 @@ func (s *Store) PatchTrack(ctx context.Context, filename string, values map[stri
 		return false, nil
 	}
 
+	return true, s.Save(ctx, data)
+}
+
+// PatchCompanion applies companion-tier changes to one track. It is the
+// strict mirror of PatchTrack for machine-managed companion fields: any
+// writable or derived field is rejected outright (reaching this method
+// with one means a caller bypassed schema filtering, always a bug), and
+// only the STT upload, STT delete, and reconciliation paths call it.
+//
+// The dense-catalog invariant applies: a companion field removed by
+// companion-only deletion is written as "" rather than removed, so the
+// catalog's uniform shape is preserved. The `deletes` argument carries
+// companion fields to blank, not to remove.
+//
+// Returns found=false when no track carries this filename; the caller
+// decides whether that is an error or a no-op.
+func (s *Store) PatchCompanion(ctx context.Context, filename string, values map[string]string, deletes []string) (bool, error) {
+	// Guard: only companion fields reach this method.
+	for k := range values {
+		if !schema.IsCompanion(k) {
+			return false, fmt.Errorf("refusing to write non-companion field %q through PatchCompanion", k)
+		}
+	}
+	for _, k := range deletes {
+		if !schema.IsCompanion(k) {
+			return false, fmt.Errorf("refusing to delete non-companion field %q through PatchCompanion", k)
+		}
+	}
+
+	data, _, err := s.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	tracks, ok := data["tracks"].([]interface{})
+	if !ok {
+		return false, fmt.Errorf("catalog has no tracks array")
+	}
+
+	found := false
+	for _, t := range tracks {
+		trackMap, ok := t.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if trackMap["filename"] == filename {
+			found = true
+			for k, v := range values {
+				trackMap[k] = v
+			}
+			for _, k := range deletes {
+				trackMap[k] = ""
+			}
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
 	return true, s.Save(ctx, data)
 }
 

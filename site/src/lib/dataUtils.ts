@@ -50,3 +50,38 @@ export function extractAllKeywords(tracks: Track[]): string[] {
   });
   return Array.from(kwSet).sort();
 }
+
+/**
+ * Synthetic search keywords derived from a track's companion state.
+ * Never written to R2 metadata and never merged into track.keywords,
+ * so admin metadata saves cannot persist them back to the catalogue.
+ */
+export const TRANSCRIBED_KEYWORD = 'transcribed';
+export const ABSTRACT_KEYWORD = 'abstract';
+
+/** A transcript exists when the derived slim artefact has been published. */
+export function hasTranscript(track: Track): boolean {
+  return Boolean(track['slim-hash']);
+}
+
+/** An abstract exists when the abstract index has published one. */
+export function hasAbstract(track: Track): boolean {
+  return Boolean(track['abstract-hash']);
+}
+
+/** Synthesized companion markers for one track. */
+export function companionKeywords(track: Track): string[] {
+  const out: string[] = [];
+  if (hasTranscript(track)) out.push(TRANSCRIBED_KEYWORD);
+  if (hasAbstract(track)) out.push(ABSTRACT_KEYWORD);
+  return out;
+}
+
+/**
+ * Full keyword set used for search matching: sanitized R2 keywords plus
+ * synthesized companion markers. Always returns a NEW array so
+ * track.keywords is never mutated.
+ */
+export function searchKeywords(track: Track): string[] {
+  return [...sanitizeKeywords(track.keywords), ...companionKeywords(track)];
+}

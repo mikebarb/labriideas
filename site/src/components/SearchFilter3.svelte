@@ -14,6 +14,10 @@
   let selectedSpeakers: string[] = $state([]);
   let selectedCategories: string[] = $state([]);
   let selectedKeywords: string[] = $state([]);
+  // Whether the published abstract participates in matching.
+  // Persisted in the URL as `abs=1` so a shared search link reproduces
+  // the same result set.
+  let includeAbstract: boolean = $state(false);
 
   // ─── V3 Configuration Toggle ───────────────────────────────────
   // Switch this to 'stale-at-top' later if user feedback indicates 
@@ -27,7 +31,8 @@
       query,
       speakers: selectedSpeakers,
       categories: selectedCategories,
-      keywords: selectedKeywords
+      keywords: selectedKeywords,
+      includeAbstract
     };
   });
 
@@ -83,11 +88,25 @@
     
     const kw = params.get('kw');
     if (kw) selectedKeywords = kw.split(',').map(s => s.trim()).filter(Boolean);
+
+    const ab = params.get('abs');
+    if (ab === '1') includeAbstract = true;
   }
 
 
-  onMount(() => {
+ onMount(() => {
     loadCatalog();
+    const handleCatalogUpdated = (event: Event) => {
+      const tracks = (event as CustomEvent)?.detail?.tracks;
+      if (Array.isArray(tracks)) {
+        allTracks = tracks;
+        isStale = false;
+      }
+    };
+    window.addEventListener('catalog-updated', handleCatalogUpdated);
+    return () => {
+      window.removeEventListener('catalog-updated', handleCatalogUpdated);
+    };
   });
 
   function publishState() {
@@ -96,7 +115,7 @@
     if (selectedSpeakers.length) params.set('speaker', selectedSpeakers.join(','));
     if (selectedCategories.length) params.set('cat', selectedCategories.join(','));
     if (selectedKeywords.length) params.set('kw', selectedKeywords.join(','));
-    
+    if (includeAbstract) params.set('abs', '1');
     const newUrl = params.toString() 
       ? `${window.location.pathname}?${params.toString()}` 
       : window.location.pathname;
@@ -107,7 +126,8 @@
         query,
         speakers: selectedSpeakers,
         categories: selectedCategories,
-        keywords: selectedKeywords
+        keywords: selectedKeywords,
+        includeAbstract
       }
     }));
   }
@@ -117,6 +137,7 @@
     selectedSpeakers = [];
     selectedCategories = [];
     selectedKeywords = [];
+    includeAbstract = false;
     publishState();
   }
 
@@ -179,6 +200,24 @@
         onToggle={toggleKeyword}
         color="bg-orange-100"
       />
+      <!--
+        Abstract search toggle.
+        Off by default: abstracts are long prose, so including them makes
+        common words match almost every transcribed lecture. When ON, the
+        abstract text is also searched as an exact-substring pass, so a
+        phrase the user actually typed is always found.
+      -->
+      <button
+        type="button"
+        onclick={() => { includeAbstract = !includeAbstract; publishState(); }}
+        class="text-xs px-2 py-1 rounded border transition self-center {includeAbstract
+ ? 'bg-cyan-100 border-cyan-400 text-cyan-900 font-semibold'
+                 : 'bg-gray-100 border-gray-300 text-gray-600 hover:bg-gray-200'}"
+        aria-pressed={includeAbstract}
+        title="Search the published abstract text as well as titles, speakers and keywords"
+      >
+        {includeAbstract ? '✓ Abstract' : 'Abstract'}
+      </button>
       
       {#if query || selectedSpeakers.length || selectedCategories.length || selectedKeywords.length}
         <button

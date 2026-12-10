@@ -22,9 +22,24 @@
   let selectedCategories: string[] = $state([]);
   let selectedKeywords: string[] = $state([]);
 
+  let includeAbstract: boolean = $state(false);
+
   onMount(() => {
     loadCatalog();
+    const handleCatalogUpdated = (event: Event) => {
+      const tracks = (event as CustomEvent)?.detail?.tracks;
+      if (Array.isArray(tracks)) {
+        allTracks = tracks;
+        isStale = false;
+        applyLogic();
+      }
+    };
     window.addEventListener('search3-updated', handleUpdate as EventListener);
+    window.addEventListener('catalog-updated', handleCatalogUpdated);
+    return () => {
+      window.removeEventListener('search3-updated', handleUpdate as EventListener);
+      window.removeEventListener('catalog-updated', handleCatalogUpdated);
+    };
   });
 
   function handleUpdate(event: Event) {
@@ -33,6 +48,7 @@
     selectedSpeakers = e.detail.speakers;
     selectedCategories = e.detail.categories;
     selectedKeywords = e.detail.keywords;
+    includeAbstract = e.detail.includeAbstract ?? false;
     applyLogic();
   }
 
@@ -65,15 +81,18 @@
 
     const kw = params.get('kw');
     if (kw) selectedKeywords = kw.split(',').map(s => s.trim()).filter(Boolean);
-  }
 
+    const ab = params.get('abs');
+    if (ab === '1') includeAbstract = true;
+  }
 
   function applyLogic() {
     filteredTracks = filterTracksMulti(allTracks, {
       query,
       speakers: selectedSpeakers,
       categories: selectedCategories,
-      keywords: selectedKeywords
+      keywords: selectedKeywords,
+      includeAbstract
     });
   }
 </script>

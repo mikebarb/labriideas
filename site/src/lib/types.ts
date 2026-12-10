@@ -16,6 +16,18 @@ export interface Track {
   keywords?: string[];         // Optional array of tags
   localPreviewUrl?: string;
   hash?: string;
+
+  // ─── Companion tier (machine-managed, read-only) ───
+  // From the catalogue's third schema tier. Never authored by admins
+  // and never sent back on metadata saves.
+  'stt-hash'?: string;      // SHA-256 of canonical .stt.json bytes
+  'slim-hash'?: string;     // SHA-256 of derived .slim.json bytes
+  'abstract-hash'?: string; // SHA-256 of abstract text; empty = no abstract
+  'stt-reviewed'?: string;  // "true" | "false" review flag
+
+  /** Runtime-only abstract text merged in from abstracts.json.gz. */
+  abstract?: string;
+
   metadata: {
     title: string;
     artist: string;
@@ -56,7 +68,8 @@ export interface SearchParams {
   category: string;
   keywords: string[];
   isFuzzy: boolean;
+  includeAbstract?: boolean;
 }
 
 // Used by the URL layer
-export type SearchParamKey = 'title' | 'speaker' | 'category' | 'keywords' | 'fuzzy';
+export type SearchParamKey = 'title' | 'speaker' | 'category' | 'keywords' | 'fuzzy' | 'includeAbstract';

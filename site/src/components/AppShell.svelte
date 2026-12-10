@@ -6,7 +6,7 @@
   import { refreshAuth } from '../lib/appStatusStore'; 
   import QueueDrawer from './QueueDrawer.svelte';
   import MetadataEditor from './MetadataEditor.svelte';
-  import { getCachedCatalog } from '../lib/catalogStore.js';
+  import { getCachedCatalog} from '../lib/catalogStore.js';
 
   interface Props {
     children: Snippet;

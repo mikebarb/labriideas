@@ -1295,6 +1295,71 @@
     };
     window.addEventListener('preview-discarded', handlePreviewDiscarded);
 
+    /**
+     * Handle "play-track-at": start (or jump to) a track at a specific
+     * timestamp. Used by the transcript page's block links.
+     *
+     * Three cases:
+     *   1. The track is already active → seek in place. No play/pause
+     *      toggle, and no reload of the audio source.
+     *   2. The track is in the queue → seed its resume position, then
+     *      playTrack(). The existing waitForMetadata() path restores that
+     *      position once the new source is seekable.
+     *   3. The track is not in the queue → streaming detour. playTrack()
+     *      CASE 3 sets currentTime from track.position and
+     *      waitForMetadata() restores it after load.
+     *
+     * Why not reuse "play-track"? Because playTrack() CASE 1 (same track)
+     * TOGGLES playback, and CASE 2 uses the queued copy's own position
+     * slot. A transcript link needs an explicit seek target, so it gets
+     * an explicit event.
+     */
+    const handlePlayTrackAt = async (e: Event) => {
+      const detail = (e as CustomEvent).detail as {
+        track?: Track;
+        time?: number;
+        autoplay?: boolean;
+      };
+      const track = detail?.track;
+      const time = detail?.time;
+      if (!track?.filename || typeof time !== 'number' || !isFinite(time) || time < 0) return;
+
+      const autoplay = detail?.autoplay ?? true;
+
+      // ── CASE 1: already the active track → seek in place ──
+      if (currentTrack?.filename === track.filename && audioElement) {
+        const max = isFinite(audioElement.duration) && audioElement.duration > 0
+          ? audioElement.duration - 0.1
+          : time;
+        const target = Math.max(0, Math.min(time, max));
+        audioElement.currentTime = target;
+        currentTime = target;
+        updateCurrentTrackPosition(target);
+        if (autoplay && audioElement.paused) {
+          try {
+            await audioElement.play();
+            status = 'playing';
+          } catch (err) {
+            console.warn('[Player] play-track-at autoplay failed:', err);
+          }
+        }
+        return;
+      }
+
+      // ── CASE 2: in the queue → seed the resume position, then play ──
+      const queuedIndex = tracks.findIndex((t) => t.filename === track.filename);
+      if (queuedIndex !== -1) {
+        tracks[queuedIndex] = { ...tracks[queuedIndex], position: time };
+        commitQueue();
+        await playTrack(tracks[queuedIndex]);
+        return;
+      }
+
+      // ── CASE 3: streaming detour ──
+      await playTrack({ ...track, position: time });
+    };
+    window.addEventListener('play-track-at', handlePlayTrackAt);
+
     return () => {
       window.removeEventListener('play-track', handlePlay);
       window.removeEventListener('add-to-queue', handleAddToQueue);
@@ -1305,6 +1370,8 @@
       window.removeEventListener('beforeunload', flushPosition);
       window.removeEventListener('toggle-play', handleTogglePlay);
       window.removeEventListener('preview-discarded', handlePreviewDiscarded);
+      window.removeEventListener('play-track-at', handlePlayTrackAt);
+
     };
   });
 </script>

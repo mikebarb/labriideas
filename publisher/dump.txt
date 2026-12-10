@@ -1,0 +1,2 @@
+﻿Wrote 187739 bytes to catalog.json.gz
+Wrote 984105 bytes to catalog.json

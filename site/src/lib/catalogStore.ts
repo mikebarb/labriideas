@@ -7,6 +7,10 @@ declare global {
   }
 }
 
+import { getAbstracts, getCachedAbstracts, revalidateAbstracts, 
+         mergeAbstracts, clearAbstractsMemoryCache } from './abstractStore';
+import { base64ToArrayBuffer, arrayBufferToBase64, inflateGzipJson } from './gzip';
+
 // ─── Online/Offline Revalidation ───
 // When the browser comes back online, check if we have a cached
 // catalog and trigger a revalidation. This ensures the catalog
@@ -18,57 +22,6 @@ if (typeof window !== 'undefined') {
       backgroundRevalidate();
     }
   });
-}
-
-// --- Your Exact Helper Functions ---
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binaryString = window.atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  let binary = '';
-  const bytes = new Uint8Array(buffer);
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return window.btoa(binary);
-}
-
-async function inflateCatalog(arrayBuffer: ArrayBuffer): Promise<any> {
-  // 1. Try parsing as raw JSON first (in case browser auto-decompressed via Content-Encoding)
-  try {
-    const text = new TextDecoder().decode(arrayBuffer);
-    const data = JSON.parse(text);
-    console.log("inflateCatalog: Data was already raw JSON (browser auto-decompressed).");
-    return data;
-  } catch (e) {
-    // It's not valid JSON, so it must be zipped. Continue to step 2.
-  }
-
-  // 2. Try to decompress as Gzip
-  try {
-    const ds = new DecompressionStream('gzip');
-    const decompressedStream = new Response(arrayBuffer).body!.pipeThrough(ds);
-    const blob = await new Response(decompressedStream).blob();
-    const text = await blob.text();
-    return JSON.parse(text);
-  } catch (gzipError) {
-    console.error("inflateCatalog: Data is neither raw JSON nor valid Gzip.", gzipError);
-    
-    // 3. DEBUGGING: Log the first 4 bytes to see what the data actually is
-    const bytes = new Uint8Array(arrayBuffer.slice(0, 4));
-    const hex = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join(' ');
-    console.error("inflateCatalog: First 4 bytes (hex):", hex); 
-    // If it's gzip, it will start with "1f 8b 08"
-    // If it's an HTML error, it might start with "<!DO" (3c 21 44 4f)
-    
-    throw new Error("Catalog data is corrupted or in an unexpected format.");
-  }
 }
 
 // ─── Encapsulated Cache I/O ───
@@ -99,24 +52,35 @@ export function getCatalogVersion(): string {
 }
 
 
-// Inflates a Base64 gzipped string into the catalog array and stores it in memory
-async function inflateBase64ToCatalog(base64: string): Promise<any[]> {
+// Inflates a Base64 gzipped string into the catalog array and stores it in memory.
+//
+// The abstract index is a SEPARATE published artefact. It is fetched
+// independently and merged in here so that every consumer of the
+// catalogue — search, track cards, the player — sees `track.abstract`
+// without each of them having to make a second request.
+//
+// The merge is deliberately non-destructive: the catalogue's own
+// `abstract-hash` (the machine-managed third tier) is left exactly as
+// the server wrote it. Only the runtime `abstract` property is added.
+//
+// Inflates a Base64 gzipped string into the catalog array, merges the
+// provided abstracts map (or in-memory abstracts), and stores it in memory.
+async function inflateBase64ToCatalog(
+  base64: string,
+  abstracts?: Map<string, { abstract: string; hash: string }>
+): Promise<any[]> {
   const buffer = base64ToArrayBuffer(base64);
-  const data = await inflateCatalog(buffer);
-  const catalog = data.tracks || [];
-  window.__LABRI_CATALOG__ = catalog; 
+  const data = await inflateGzipJson(buffer);
+  let catalog = data.tracks || [];
+
+  const absMap = abstracts ?? window.__LABRI_ABSTRACTS__;
+  if (absMap) {
+    catalog = mergeAbstracts(catalog, absMap);
+  }
+
+  window.__LABRI_CATALOG__ = catalog;
   return catalog;
 }
-
-/*
-   async function inflateCatalog(arrayBuffer) {
-    const ds = new DecompressionStream('gzip');
-    const decompressedStream = new Response(arrayBuffer).body.pipeThrough(ds);
-    const blob = await new Response(decompressedStream).blob();
-    const text = await blob.text();
-    return JSON.parse(text);
-  }
-*/
 
 // -----------------------------------
 
@@ -127,25 +91,29 @@ async function inflateBase64ToCatalog(base64: string): Promise<any[]> {
  * 3. Otherwise, executes the fetch/decompress pipeline.
  */
 export async function getCatalog(): Promise<any[]> {
-  // 1. Already inflated and in memory! Return instantly.
   if (window.__LABRI_CATALOG__ && window.__LABRI_CATALOG__.length > 0) {
     return window.__LABRI_CATALOG__;
   }
 
-  // 2. Another component is already fetching/decompressing. Wait for it.
   if (window.__LABRI_CATALOG_PROMISE__) {
     return window.__LABRI_CATALOG_PROMISE__;
   }
 
-  // 3. We are the first to call this. Start the pipeline.
-  window.__LABRI_CATALOG_PROMISE__ = loadCatalogInternal();
-  
+  // Fetch catalog and abstracts in parallel so callers always receive
+  // tracks with abstracts already merged.
+  window.__LABRI_CATALOG_PROMISE__ = (async () => {
+    const [tracks, abstracts] = await Promise.all([
+      loadCatalogInternal(),
+      getAbstracts(),
+    ]);
+    const merged = mergeAbstracts(tracks, abstracts);
+    window.__LABRI_CATALOG__ = merged;
+    return merged;
+  })();
+
   try {
-    //const catalog = await window.__LABRI_CATALOG_PROMISE__;
-    //return catalog;
     return await window.__LABRI_CATALOG_PROMISE__;
   } finally {
-    // Clear the promise lock whether it succeeded or failed
     window.__LABRI_CATALOG_PROMISE__ = undefined;
   }
 }
@@ -163,46 +131,43 @@ export async function getCatalog(): Promise<any[]> {
 // to use getCatalog() which waits for a fresh server response.
 
 export async function getCachedCatalog(): Promise<{ tracks: any[]; isStale: boolean }> {
-  console.log("getCachedCatalog called");
-  // 1. Already in memory? Return instantly.
+  // 1. Already in memory (already merged) → return instantly.
   if (window.__LABRI_CATALOG__ && window.__LABRI_CATALOG__.length > 0) {
-    // Fire-and-forget revalidation in the background
     backgroundRevalidate();
     return { tracks: window.__LABRI_CATALOG__, isStale: false };
   }
 
-  // 2. Another component is already fetching. Wait for it.
+  // 2. Another component is already loading → share that promise.
   if (window.__LABRI_CATALOG_PROMISE__) {
     const tracks = await window.__LABRI_CATALOG_PROMISE__;
     backgroundRevalidate();
     return { tracks, isStale: false };
   }
 
-  // 3. Try local cache first (fast path)
+  // 3. Try localStorage first (fast path) — inflate catalog AND cached
+  //    abstracts together so the very first render has abstracts attached.
+  //    Store the promise on __LABRI_CATALOG_PROMISE__ so simultaneous
+  //    mounters (AppShell, SearchFilter3, SearchResults3) share one merge.
   const cached = await readCatalogCache();
   if (cached) {
     try {
-      // Start a new promise for the decompression, but don't assign it
-      // to the global promise — we want to return immediately with the
-      // cached data, not block other callers.
-      const tracks = await inflateBase64ToCatalog(cached.data);
-      // Fire-and-forget revalidation
+      window.__LABRI_CATALOG_PROMISE__ = (async () => {
+        const abstracts = await getCachedAbstracts();
+        return await inflateBase64ToCatalog(cached.data, abstracts);
+      })();
+      const tracks = await window.__LABRI_CATALOG_PROMISE__;
+      window.__LABRI_CATALOG_PROMISE__ = undefined;
       backgroundRevalidate();
       return { tracks, isStale: true };
     } catch (e) {
-      // Cache corrupted, clear it and fall through to server
+      window.__LABRI_CATALOG_PROMISE__ = undefined;
       console.warn('Local cache corrupted, clearing', e);
       await clearCatalogCache();
     }
   }
 
-  // 4. No cache at all — fall back to the full server fetch (blocking)
-  // This is the same path as getCatalog() for cold starts.
-  if (!window.__LABRI_CATALOG_PROMISE__) {
-    window.__LABRI_CATALOG_PROMISE__ = loadCatalogInternal();
-  }
-  const tracks = await window.__LABRI_CATALOG_PROMISE__;
-  window.__LABRI_CATALOG_PROMISE__ = undefined;
+  // 4. Cold start (no localStorage cache) — fetch catalog + abstracts together.
+  const tracks = await getCatalog();
   return { tracks, isStale: false };
 }
 
@@ -303,42 +268,45 @@ async function loadCatalogInternal(): Promise<any[]> {
 let revalidationInProgress = false;
 
 async function backgroundRevalidate(): Promise<void> {
-  // Prevent concurrent revalidations
   if (revalidationInProgress) return;
   revalidationInProgress = true;
 
   try {
     const clientVersion = getCatalogVersion();
-    const res = await fetch(
-      `${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`
-    );
 
-    // 304 = our cache is still current
-    if (res.status === 304) return;
+    // Revalidate catalog and abstracts in parallel.
+    const [catalogRes, updatedAbstracts] = await Promise.all([
+      fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`)
+        .catch(() => null),
+      revalidateAbstracts(),
+    ]);
 
-    // 200 = new version available
-    if (res.ok) {
-      const arrayBuffer = await res.arrayBuffer();
-      const newETag = res.headers.get('ETag') || '';
-      const base64Data = arrayBufferToBase64(arrayBuffer);
+    let catalogChanged = false;
+    let newCatalogBase64: string | null = null;
 
-      // Update localStorage
-      await writeCatalogCache(base64Data, newETag);
+    if (catalogRes && catalogRes.status !== 304 && catalogRes.ok) {
+      const arrayBuffer = await catalogRes.arrayBuffer();
+      const newETag = catalogRes.headers.get('ETag') || '';
+      newCatalogBase64 = arrayBufferToBase64(arrayBuffer);
+      await writeCatalogCache(newCatalogBase64, newETag);
+      catalogChanged = true;
+    }
 
-      // Update in-memory cache so the next call to getCachedCatalog
-      // returns the fresh data. We inflate it here but don't return it.
-      try {
-        await inflateBase64ToCatalog(base64Data);
-      } catch (e) {
-        console.warn('Background revalidation: failed to inflate new catalog', e);
-      }
+    if (catalogChanged && newCatalogBase64) {
+      await inflateBase64ToCatalog(newCatalogBase64, updatedAbstracts ?? window.__LABRI_ABSTRACTS__);
+      window.dispatchEvent(new CustomEvent('catalog-updated', {
+        detail: { tracks: window.__LABRI_CATALOG__ }
+      }));
+    } else if (updatedAbstracts && window.__LABRI_CATALOG__) {
+      // Catalog itself was 304, but a new abstract index arrived: re-merge
+      // and notify mounted search components.
+      window.__LABRI_CATALOG__ = mergeAbstracts(window.__LABRI_CATALOG__, updatedAbstracts);
+      window.dispatchEvent(new CustomEvent('catalog-updated', {
+        detail: { tracks: window.__LABRI_CATALOG__ }
+      }));
     }
   } catch (err) {
-    // Network error is expected if offline — ignore silently
-    // The cached version remains available.
-    if (err instanceof TypeError && err.message === 'Failed to fetch') {
-      // Offline — do nothing
-    } else {
+    if (!(err instanceof TypeError && err.message === 'Failed to fetch')) {
       console.warn('Background revalidation failed:', err);
     }
   } finally {
@@ -346,7 +314,10 @@ async function backgroundRevalidate(): Promise<void> {
   }
 }
 
-// Call this if an admin updates the catalog and you need to force a refresh
+// Call this if an admin updates the catalog and you need to force a refresh.
+// Both caches are cleared: the catalogue itself and the abstract index,
+// because an admin upload can change either (an STT upload writes both).
 export function clearCatalogMemoryCache() {
   window.__LABRI_CATALOG__ = undefined;
+  clearAbstractsMemoryCache();
 }
