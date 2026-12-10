@@ -280,13 +280,32 @@ func main() {
 	// trustworthy after a parallel run. A regeneration derives the
 	// catalog from R2 enumeration and overwrites whatever is there.
 	fmt.Println("\n--- Rebuilding catalog on the server ---")
+
+	// A crawl job lives only in the server's in-memory registry. If the
+	// server restarts mid-rebuild, the job is gone and the poll returns
+	// ErrCrawlJobLost — but the R2 deletes have already succeeded, so
+	// aborting here would strand a half-finished run and force the operator
+	// to reconstruct what happened. A crawl is idempotent (it re-derives the
+	// catalogue from R2 enumeration), so one retrigger is safe.
 	jobID, err := c.TriggerCrawl()
 	if err != nil {
 		log.Fatalf("could not start catalog rebuild: %v", err)
 	}
 	client.Printf("Crawl job %s started; waiting…", jobID)
 	if err := c.PollCrawlStatus(jobID); err != nil {
-		log.Fatalf("catalog rebuild failed: %v", err)
+		if errors.Is(err, client.ErrCrawlJobLost) {
+			client.Printf("⚠️  Crawl job %s was lost (server restarted); retriggering once…", jobID)
+			jobID, err = c.TriggerCrawl()
+			if err != nil {
+				fatalPartialRebuild("could not restart catalog rebuild after job loss: %v", err)
+			}
+			client.Printf("Crawl job %s started; waiting…", jobID)
+			if err := c.PollCrawlStatus(jobID); err != nil {
+				fatalPartialRebuild("catalog rebuild failed after retrigger: %v", err)
+			}
+		} else {
+			fatalPartialRebuild("catalog rebuild failed: %v", err)
+		}
 	}
 
 	// ── 7. VERIFY the catalog has no entry for any deleted name ──
@@ -407,6 +426,31 @@ func main() {
 }
 
 // ─────────────────────────────────────────────────────────────
+// fatalPartialRebuild reports a catalogue-rebuild failure in the context of a
+// run whose deletions have ALREADY succeeded.
+//
+// WHY THIS EXISTS: by the time the rebuild block runs, three things have
+// happened and none can be undone — the R2 objects were deleted, their absence
+// was verified, and the delete handler hot-patched the catalogue via
+// RemoveTrack. What is missing is only the authoritative re-derive from R2
+// enumeration, and the catalogue/abstracts verification that follows it.
+//
+// A bare "catalog rebuild failed" invites the operator to assume nothing was
+// deleted, which is the opposite of the truth. Naming the partial position is
+// the same discipline the server applies when it returns status "partial".
+//
+// Every rebuild-failure exit in this file goes through here, so there is one
+// place to keep the wording honest.
+func fatalPartialRebuild(format string, args ...any) {
+	fmt.Println()
+	fmt.Println("⚠️  PARTIAL COMPLETION — deletions succeeded, catalogue rebuild did not.")
+	fmt.Println("    R2 objects are confirmed gone, and the delete handler hot-patched")
+	fmt.Println("    the catalogue. It has NOT been re-derived from R2, so treat the")
+	fmt.Println("    catalogue as provisional until a crawl completes.")
+	fmt.Println("    Recovery: restart the server, POST /api/start-crawl, then re-verify")
+	fmt.Println("    the catalogue and the abstract index.")
+	log.Fatalf(format, args...)
+}
 
 // resolveOrDie resolves a required parameter; a missing value is a
 // usage error (exit 2, per the agreed exit-code scheme).

@@ -282,15 +282,60 @@ func (c *Client) TriggerCrawl() (string, error) {
 // wiped. The crawl died with it; a new one must be triggered.
 var ErrCrawlJobLost = errors.New("crawl job no longer exists on the server (server restarted?)")
 
-// PollCrawlStatus blocks until the job is completed or failed.
+// crawlPollTimeout bounds the whole poll. A crawl over the full corpus takes
+// roughly 1.5 minutes; 30 minutes is far beyond any legitimate run while still
+// guaranteeing that a wedged job or an unreachable server produces an error
+// instead of an indefinite hang.
+const crawlPollTimeout = 30 * time.Minute
+
+// crawlPollMaxConsecutiveErrors bounds how many times in a row a request may
+// fail before the poll gives up. A slow crawl is one thing; a server that is
+// simply down is another, and it deserves fast, explicit feedback rather than
+// 30 minutes of silent retrying.
+const crawlPollMaxConsecutiveErrors = 30
+
+// PollCrawlStatus blocks until the job reaches a terminal status.
+//
+// TERMINATION IS KEYED ON STATUS, NEVER ON PROGRESS — this is load-bearing.
+// A job can report progress 100 for a pass that is about to be superseded:
+// the job runner writes 100 at the end of every pass and resets it to 0 only
+// if a change arrived mid-crawl and a re-run is pending. Returning on progress
+// would let the caller treat a catalogue that is about to be rewritten as
+// final. "completed" and "failed" are the only terminal statuses.
+//
+// The progress line is printed unconditionally rather than only when the value
+// increases, because a re-run resets progress from 100 to 0 — a
+// "print on increase" guard would go silent for the whole second pass.
 func (c *Client) PollCrawlStatus(jobID string) error {
+	deadline := time.Now().Add(crawlPollTimeout)
+	consecutiveErrors := 0
+	var lastErr error
+
 	for {
+		if time.Now().After(deadline) {
+			fmt.Println() // end the \r progress line before the error
+			if lastErr != nil {
+				return fmt.Errorf("crawl %s did not finish within %s (last error: %w)",
+					jobID, crawlPollTimeout, lastErr)
+			}
+			return fmt.Errorf("crawl %s did not finish within %s (server still reports it as running)",
+				jobID, crawlPollTimeout)
+		}
+
 		// CHANGED: routed through c.get for token attachment.
 		resp, err := c.get(fmt.Sprintf("%s/api/crawl-status?job_id=%s", c.BaseURL, jobID))
 		if err != nil {
+			lastErr = err
+			consecutiveErrors++
+			if consecutiveErrors >= crawlPollMaxConsecutiveErrors {
+				fmt.Println() // end the \r progress line before the error
+				return fmt.Errorf("crawl %s: server unreachable after %d consecutive attempts: %w",
+					jobID, consecutiveErrors, err)
+			}
 			timeSleep(1)
 			continue
 		}
+		consecutiveErrors = 0
 
 		// CHANGED: EVERY non-200 must terminate the poll. Previously only 401
 		// was checked; a 404 (job gone) fell through to the JSON decode below,
@@ -302,6 +347,7 @@ func (c *Client) PollCrawlStatus(jobID string) error {
 				fmt.Println() // end the \r progress line before the error
 				return ErrCrawlJobLost
 			}
+			fmt.Println()
 			return statusError(resp)
 		}
 
@@ -312,6 +358,7 @@ func (c *Client) PollCrawlStatus(jobID string) error {
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 			resp.Body.Close()
+			fmt.Println()
 			return fmt.Errorf("could not read crawl status: %w", err)
 		}
 		resp.Body.Close()
@@ -323,6 +370,7 @@ func (c *Client) PollCrawlStatus(jobID string) error {
 			fmt.Println("\n✅ Catalog rebuild finished on server.")
 			return nil
 		case "failed":
+			fmt.Println() // end the \r progress line so the error reads cleanly
 			return fmt.Errorf("crawl failed: %s", status.Message)
 		}
 		timeSleep(1)

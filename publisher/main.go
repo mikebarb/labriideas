@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,9 +67,61 @@ var menuSchemaBytes []byte
 // simultaneous failures coalesce into ONE crawl. lastAutoCrawl is the
 // cooldown: a crawl that FAILED to produce the catalog must not be
 // immediately re-triggered by every subsequent request.
+//
+// ─── Crawl single-flight coordination ───
+//
+// crawlMu guards every field below. crawlActive is the authority; the
+// other three are derived state and must only be read or written while
+// holding it.
+//
+// INVARIANT: crawlActive == true implies activeCrawlJobID names a job
+// that is present in jobRegistry and still running. Both are published
+// inside one critical section by startCrawlLocked(), which is the only
+// place that sets them.
 var crawlMu sync.Mutex
 var crawlActive bool
+var activeCrawlJobID string
+
+// pendingCrawlRerun collapses every request that arrived while a
+// crawl was in flight into ONE extra pass. It is deliberately a
+// boolean, not a queue: if five metadata writes land during a
+// single crawl, one more pass after it publishes all five, and a
+// queue would only buy redundant extra enumerations.
+var pendingCrawlRerun bool
+var pendingCrawlReason string
+
+// crawlWorkerFunc is the seam between the coordination layer
+// (requestCrawl / runCrawlJob) and the crawl itself.
+//
+// Production code must NEVER assign this. It exists solely so tests can
+// substitute a deterministic stub and exercise the coordination rules
+// (join, collapse, deferral, terminal-state ownership) without R2, without
+// a running server, and without timing dependence on a real crawl.
+//
+// Declared as a var rather than a plain func call so a test can swap it and
+// restore it with defer.
+var crawlWorkerFunc = startCrawlWorker
+
 var lastAutoCrawl time.Time
+
+// crawlSeq guarantees unique job IDs even when two crawls start within the
+// same clock tick.
+//
+// WHY THIS EXISTS: job IDs were derived from time.Now().UnixNano() alone.
+// Windows' clock resolution is coarse (often 0.5-15ms), so two calls in the
+// same tick return identical values — observed in practice as a manual crawl
+// and an automatic regeneration sharing one ID. A collision is not cosmetic:
+// startCrawlLocked Stores the new job at the same key, silently overwriting
+// the first job's registry entry, so anything polling the first ID begins
+// reading the second job's progress.
+//
+// A monotonic counter makes the ID unique regardless of clock behaviour.
+var crawlSeq atomic.Uint64
+
+// newCrawlJobID returns a collision-free job identifier.
+func newCrawlJobID() string {
+	return fmt.Sprintf("crawl-%d-%d", time.Now().UnixNano(), crawlSeq.Add(1))
+}
 
 // autoCrawlCooldown bounds how often a missing catalog can trigger a
 // regeneration, so a persistently broken environment cannot spawn an
@@ -87,54 +140,217 @@ type UploadTrackRequest struct {
 	Metadata map[string]string `json:"metadata"`
 }
 
-// maybeTriggerRegeneration starts an asynchronous catalog regeneration
-// if none is running AND the cooldown has elapsed. It is the recovery
-// path for a MISSING catalog: the catalog is a derivable artefact, so
-// one regeneration restores both the hot-patch surface and the public
-// /api/catalog read path. Returns the job ID, or "" when suppressed.
+// startCrawlLocked registers a job and spawns its runner.
+//
+// PRECONDITION: the caller holds crawlMu AND has already set
+// crawlActive = true. Registration and the active flag must be published
+// atomically — if a caller set the flag, released the lock, and only then
+// registered, another caller could pass its own "is it active?" test in
+// that window and start a second crawl.
+//
+// auto is threaded through to runCrawlJob so the exit can decide whether
+// to stamp lastAutoCrawl. It is a parameter rather than package state
+// because a re-run inside runCrawlJob is the same kind as the pass that
+// started it.
+func startCrawlLocked(message string, auto bool) string {
+	jobID := newCrawlJobID()
+	activeCrawlJobID = jobID
+
+	jobRegistry.Store(jobID, &CrawlJob{
+		ID:       jobID,
+		Status:   "running",
+		Progress: 0,
+		Message:  message,
+	})
+
+	go runCrawlJob(jobID, auto)
+	return jobID
+}
+
+// runCrawlJob executes the crawl and keeps the job open across any re-run
+// requested while this one was in flight.
+//
+// WHY THE LOOP: a crawl reads R2, then writes catalog.json.gz wholesale and
+// reconciles abstracts.json.gz. If an upload or metadata write lands after
+// this crawl took its R2 listing snapshot but before it published, the
+// published catalogue lacks that change. Refusing the second request would
+// silently drop it. Collapsing all mid-crawl requests into one extra pass
+// keeps the cost bounded while guaranteeing the final write reflects
+// everything that happened.
+//
+// WHY THE SAME JOB ID: an existing poller (cmd/bulk-delete polls
+// /api/crawl-status until progress reaches 100 and treats that as "the
+// catalogue is written and authoritative"). Reporting the extra pass as a
+// separate job would let that poller return at the first pass's 100% — i.e.
+// exactly when its verification could observe a stale catalogue. One job
+// ID, one final terminal state.
+//
+// auto distinguishes an automatic regeneration from a manual crawl for ONE
+// purpose: whether to stamp lastAutoCrawl (see the comment at the exit).
+func runCrawlJob(jobID string, auto bool) {
+	for {
+		crawlWorkerFunc(jobID) // one full pass; writes no terminal success state
+
+		crawlMu.Lock()
+		rerun := pendingCrawlRerun
+		reason := pendingCrawlReason
+		pendingCrawlRerun = false
+		pendingCrawlReason = ""
+
+		if !rerun {
+			// Final pass. Publish the terminal state now, and only now:
+			// every previous pass deliberately left Status as "running"
+			// so a poller could never observe completion of a pass that
+			// was about to be superseded.
+			//
+			// GUARD: a failed pass already wrote Status = "failed" inside
+			// startCrawlWorker's finish closure. Overwriting it here would
+			// report a failed crawl as a success, and the cooldown would
+			// then suppress the retry that failure calls for.
+			if v, ok := jobRegistry.Load(jobID); ok {
+				if job, ok := v.(*CrawlJob); ok && job.Status != "failed" {
+					job.Status = "completed"
+					job.Progress = 100
+					jobRegistry.Store(jobID, job)
+				}
+			}
+
+			crawlActive = false
+			activeCrawlJobID = ""
+
+			// lastAutoCrawl records when an AUTOMATIC regeneration last
+			// RAN — success OR failure — matching the pre-5g behaviour.
+			//
+			// It is deliberately stamped on failure too: a broken
+			// credential or an R2 outage must not be retried in a tight
+			// loop by every subsequent metadata write. The cooldown is a
+			// rate limiter, not a success marker.
+			//
+			// It is NOT stamped for manual crawls. A manual crawl is an
+			// operator action; the next automatic trigger after it is
+			// genuine — a metadata write or a delete-sync failure that the
+			// manual crawl did not address.
+			if auto {
+				lastAutoCrawl = time.Now()
+			}
+			crawlMu.Unlock()
+			return
+		}
+
+		// A re-run is needed. If the pass that just finished FAILED, do not
+		// retry immediately: a persistent failure would otherwise be
+		// attempted twice back to back. Leave the change to the next
+		// trigger and say so — a silent drop is worse than a logged
+		// deferral.
+		failed := false
+		if v, ok := jobRegistry.Load(jobID); ok {
+			if job, ok := v.(*CrawlJob); ok && job.Status == "failed" {
+				failed = true
+			}
+		}
+		if failed {
+			crawlActive = false
+			activeCrawlJobID = ""
+			crawlMu.Unlock()
+			log.Printf("[crawl %s] re-run requested during a failed pass (%s); deferring to the next trigger", jobID, reason)
+			return
+		}
+
+		// Reset to running BEFORE the next pass. finish no longer writes a
+		// success status, so there is nothing to un-write; this only
+		// restores progress, because the previous pass left it at 100.
+		if v, ok := jobRegistry.Load(jobID); ok {
+			if job, ok := v.(*CrawlJob); ok {
+				job.Status = "running"
+				job.Progress = 0
+				job.Message = "Re-running crawl (change arrived mid-run): " + reason
+				jobRegistry.Store(jobID, job)
+			}
+		}
+		crawlMu.Unlock()
+
+		log.Printf("[crawl %s] change arrived during the crawl (%s); re-running once to publish it", jobID, reason)
+	}
+}
+
+// requestCrawl is the single entry point for starting a manual crawl.
+//
+// Every caller must come through here: startCrawlHandler, and anything
+// added later. Before this existed, startCrawlHandler spawned its worker
+// directly and never set crawlActive, so a manual /api/start-crawl could
+// run in parallel with an automatic regeneration — two full R2
+// enumerations and two competing wholesale writes of catalog.json.gz.
+//
+// Returns the job ID to poll and whether this call actually started it.
+// When a crawl is already running, the caller JOINS that job: the
+// returned ID is the existing job's, so the caller keeps polling the same
+// /api/crawl-status endpoint with no protocol change.
+//
+// LOCK DISCIPLINE: one acquisition, one deferred release. startCrawlLocked
+// is called while holding it (its precondition), and the spawned goroutine
+// takes its OWN lock later — that is a separate acquisition, not a release
+// of this one.
+func requestCrawl(reason string) (jobID string, started bool) {
+	crawlMu.Lock()
+	defer crawlMu.Unlock()
+
+	if crawlActive {
+		// Join rather than duplicate. Record that one extra pass is needed
+		// after the current one, because this request exists precisely
+		// because something changed — and the in-flight crawl may have
+		// snapshotted R2 before that change landed.
+		pendingCrawlRerun = true
+		pendingCrawlReason = reason
+		log.Printf("[crawl] joining job %s instead of starting another (%s)", activeCrawlJobID, reason)
+		return activeCrawlJobID, false
+	}
+
+	crawlActive = true
+	jobID = startCrawlLocked("Manual crawl: "+reason, false)
+	log.Printf("[ADMIN] Crawl started: job %s (%s)", jobID, reason)
+	return jobID, true
+}
+
+// maybeTriggerRegeneration starts an asynchronous catalogue regeneration
+// if none is running AND the cooldown has elapsed. It is the recovery path
+// for a MISSING catalogue or abstracts index: both are derivable
+// artefacts, so one regeneration restores the hot-patch surface and the
+// public read path. Returns the job ID, or "" when suppressed.
+//
+// BEHAVIOUR CHANGE (deliberate): when a crawl is ALREADY running, this
+// used to log and return "". It now records a pending re-run instead.
+// Refusing was unsafe in a specific case: an upload whose metadata write
+// failed calls this, and the in-flight crawl may have taken its R2
+// snapshot before that metadata landed — refusing meant the published
+// catalogue silently lacked the change until some later, unrelated
+// trigger. One extra pass is cheap next to a stale publication.
+//
+// The cooldown applies only when NOT already running, which preserves its
+// original purpose: rate-limiting repeated self-healing triggers, not
+// serialising work that is already serialised by crawlActive.
 //
 // LOCK DISCIPLINE: crawlMu is acquired exactly ONCE and released by a
 // single deferred Unlock. Do NOT add an explicit Unlock anywhere in this
 // function — mixing defer with a manual Unlock causes "sync: unlock of
-// unlocked mutex", a fatal error that cannot be recovered. The spawned
-// goroutine takes its OWN lock when it clears the flag; that is a
-// separate acquisition, not a release of this one.
+// unlocked mutex", a fatal error that cannot be recovered.
 func maybeTriggerRegeneration(reason string) string {
 	crawlMu.Lock()
 	defer crawlMu.Unlock()
 
 	if crawlActive {
-		log.Printf("Regeneration already in progress; not starting another (%s)", reason)
-		return ""
+		pendingCrawlRerun = true
+		pendingCrawlReason = "automatic: " + reason
+		log.Printf("Regeneration already in progress; a re-run will follow (%s)", reason)
+		return activeCrawlJobID
 	}
 	if !lastAutoCrawl.IsZero() && time.Since(lastAutoCrawl) < autoCrawlCooldown {
 		log.Printf("Regeneration cooldown active (%.0f minute window); not starting another (%s)",
 			autoCrawlCooldown.Minutes(), reason)
 		return ""
 	}
+
 	crawlActive = true
-
-	jobID := fmt.Sprintf("crawl-%d", time.Now().UnixNano())
-	jobRegistry.Store(jobID, &CrawlJob{
-		ID:       jobID,
-		Status:   "running",
-		Progress: 0,
-		Message:  "Automatic regeneration: " + reason,
-	})
-
-	// The goroutine re-acquires crawlMu to clear the flag when the crawl
-	// finishes — on success OR failure, because a failed crawl has still
-	// "just run" and must not be immediately retried.
-	go func() {
-		defer func() {
-			crawlMu.Lock()
-			crawlActive = false
-			lastAutoCrawl = time.Now()
-			crawlMu.Unlock()
-		}()
-		startCrawlWorker(jobID)
-	}()
-
+	jobID := startCrawlLocked("Automatic regeneration: "+reason, true)
 	log.Printf("[ADMIN] Automatic catalog regeneration triggered (%s): job %s", reason, jobID)
 	return jobID
 }
@@ -1700,7 +1916,29 @@ func startCrawlWorker(jobID string) {
 		}
 	}()
 
-	// finish is the ONLY writer of the terminal job state.
+	// finish closes the progress channel, drains the listener, and
+	// publishes this pass's outcome.
+	//
+	// REFACTORED (Step 5g): it is no longer the ONLY writer of terminal
+	// job state, and it writes a terminal Status ONLY for a failure.
+	//
+	//   "failed"  → written here. runCrawlJob reads Status to decide not
+	//               to retry immediately; a persistent failure (bad
+	//               credentials, R2 outage) must not be attempted twice
+	//               back to back.
+	//
+	//   completed → Status is deliberately LEFT as "running".
+	//               runCrawlJob owns that decision, because a change may
+	//               have arrived while this pass ran. In that case one
+	//               more pass runs on the SAME job ID, and the job must
+	//               not appear finished in the meantime — a poller that
+	//               saw "completed" here would treat a superseded
+	//               catalogue as final.
+	//
+	// Progress and Message are ALWAYS published: they describe the pass
+	// that just finished, and the message is load-bearing on the
+	// reconcile-failed path below, where it is the only place the
+	// operator learns the abstracts index needs another crawl.
 	finish := func(status, message string, progress int) {
 		close(progressChan)
 		<-listenerDone
@@ -1709,7 +1947,9 @@ func startCrawlWorker(jobID string) {
 		if !ok {
 			return
 		}
-		j.Status = status
+		if status == "failed" {
+			j.Status = status
+		}
 		j.Progress = progress
 		j.Message = message
 		jobRegistry.Store(jobID, j)
@@ -1760,30 +2000,32 @@ func startCrawlWorker(jobID string) {
 }
 
 // 1. Trigger the Crawl
+//
+// REFACTORED (Step 5g): no longer spawns a worker directly. Going straight
+// to startCrawlWorker bypassed crawlActive entirely, so a manual crawl
+// could run concurrently with an automatic regeneration and with a second
+// manual trigger (two admins, or an admin click overlapping a CLI
+// bulk-delete). All three now serialise through requestCrawl.
+//
+// A caller that arrives while a crawl is running receives THAT job's ID and
+// polls it as usual; `already_running` lets the admin UI say "a
+// regeneration is already in progress" instead of appearing to ignore the
+// click. `job_id` remains a plain string so cmd/bulk-delete's existing
+// parsing is untouched, and 202 Accepted is preserved for the same reason.
 func startCrawlHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Generate a unique Job ID (simple timestamp + random for now)
-	jobID := fmt.Sprintf("crawl-%d", time.Now().UnixNano())
+	jobID, started := requestCrawl("manual")
 
-	// Initialize the Job in the registry
-	jobRegistry.Store(jobID, &CrawlJob{
-		ID:       jobID,
-		Status:   "running",
-		Progress: 0,
-		Message:  "Initializing crawl...",
-	})
-
-	// Spin up the background worker
-	go startCrawlWorker(jobID)
-
-	// Immediately return 202 Accepted + JobID
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	json.NewEncoder(w).Encode(map[string]string{"job_id": jobID})
+	json.NewEncoder(w).Encode(map[string]any{
+		"job_id":          jobID,
+		"already_running": !started,
+	})
 }
 
 // 2. Check the Status
