@@ -21,6 +21,12 @@
   // and position snapshotting.
   import { setBookmark, snapshotCurrentPosition } from '../lib/playerController.js';
 
+  import TranscriptBadge from './TranscriptBadge.svelte';
+
+  import { getCachedCatalog } from '../lib/catalogStore.js';
+  import { ensureSlimCached } from '../lib/slimClient';
+  import { pruneSlimCache } from '../lib/slimStore';
+
   // ─── Props ───
   interface Props {
     apiBase?: string;
@@ -104,12 +110,128 @@
   $effect(() => { durationStore.set(duration); });
 
   /**
-   * Publish the current `tracks` snapshot to the shared store.
+   * Publish the current `tracks` snapshot to the shared store and persist
+   * to localStorage.
+   *
+   * PERSISTENCE BOUNDARY (I6): strip the runtime `abstract` prose before
+   * writing to localStorage. Tracks added from Search3 carry ~2 KB of merged
+   * abstract text in memory; persisting it would duplicate the abstract index
+   * with no authority. The four companion hashes (stt-hash, slim-hash,
+   * abstract-hash, stt-reviewed) ARE persisted so badges render immediately
+   * on boot before the catalogue refreshes.
    */
   function commitQueue(): void {
     trackList.set(tracks);
     if (isQueueLoaded) {
-      localStorage.setItem('labri_queue', JSON.stringify(tracks));
+      const persisted = tracks.map(({ abstract: _runtimeAbstract, ...rest }) => rest);
+      localStorage.setItem('labri_queue', JSON.stringify(persisted));
+    }
+  }
+
+  /**
+   * Builds the active slim-cache retention map: queue ∪ currently-playing track
+   * (Invariant I5). Excludes transient local preview blobs.
+   *
+   * The value distinguishes three states, matching pruneSlimCache's contract:
+   *   - a hash string  = this track's current transcript; keep it
+   *   - ''             = the catalogue says there is NO transcript; purge any
+   *                      cached copy (the operator deleted it)
+   *   - undefined      = the hash is not known yet; let pruneSlimCache fall
+   *                      back to the manifest
+   */
+  function buildWantedSlimMap(): Map<string, string | undefined> {
+    const wanted = new Map<string, string | undefined>();
+    for (const t of tracks) {
+      if (!t.localBlob) wanted.set(t.filename, t['slim-hash']);
+    }
+    if (currentTrack && !currentTrack.localBlob) {
+      wanted.set(currentTrack.filename, currentTrack['slim-hash']);
+    }
+    return wanted;
+  }
+
+  /**
+   * Refreshes the four machine-managed companion fields on queued tracks
+   * and currentTrack from the catalogue, then prunes stale OPFS slim files
+   * and caches any missing slims for the active retention set.
+   *
+   * Solves two real scenarios:
+   *   1. A track queued before its transcript was published/replaced/removed
+   *      picks up its latest companion hashes automatically.
+   *   2. On mount, any OPFS slim files not belonging to (queue ∪ current)
+   *      are garbage-collected so mobile storage never leaks across sessions.
+   */
+  async function syncQueueCompanionsAndSlimCache(catalogTracks?: Track[]): Promise<void> {
+    try {
+      const catalog = catalogTracks ?? (await getCachedCatalog()).tracks;
+      const byFilename = new Map<string, Track>();
+      for (const ct of catalog) {
+        if (ct?.filename) byFilename.set(ct.filename, ct);
+      }
+
+      let changed = false;
+      const updatedTracks = tracks.map((t) => {
+        const fresh = byFilename.get(t.filename);
+        if (!fresh) return t;
+        if (
+          t['stt-hash'] !== fresh['stt-hash'] ||
+          t['slim-hash'] !== fresh['slim-hash'] ||
+          t['abstract-hash'] !== fresh['abstract-hash'] ||
+          t['stt-reviewed'] !== fresh['stt-reviewed']
+        ) {
+          changed = true;
+          return {
+            ...t,
+            'stt-hash': fresh['stt-hash'],
+            'slim-hash': fresh['slim-hash'],
+            'abstract-hash': fresh['abstract-hash'],
+            'stt-reviewed': fresh['stt-reviewed'],
+          };
+        }
+        return t;
+      });
+
+      if (changed) {
+        tracks = updatedTracks;
+        commitQueue();
+      }
+
+      if (currentTrack && !currentTrack.localBlob) {
+        const fresh = byFilename.get(currentTrack.filename);
+        if (
+          fresh &&
+          (currentTrack['stt-hash'] !== fresh['stt-hash'] ||
+            currentTrack['slim-hash'] !== fresh['slim-hash'] ||
+            currentTrack['abstract-hash'] !== fresh['abstract-hash'] ||
+            currentTrack['stt-reviewed'] !== fresh['stt-reviewed'])
+        ) {
+          currentTrack = {
+            ...currentTrack,
+            'stt-hash': fresh['stt-hash'],
+            'slim-hash': fresh['slim-hash'],
+            'abstract-hash': fresh['abstract-hash'],
+            'stt-reviewed': fresh['stt-reviewed'],
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('[Player] Could not sync companion fields from catalog:', err);
+    }
+
+    // 1. GC sweep: remove OPFS slim files not in (queue ∪ currentTrack)
+    //    and reclaim any superseded old-hash files.
+    const wanted = buildWantedSlimMap();
+    await pruneSlimCache(wanted);
+
+    // 2. Background-cache any missing slims for the active retention set.
+    const activeList: Track[] = [...tracks];
+    if (currentTrack && !currentTrack.localBlob && !activeList.some((t) => t.filename === currentTrack!.filename)) {
+      activeList.push(currentTrack);
+    }
+    for (const t of activeList) {
+      if (t['slim-hash']) {
+        ensureSlimCached(t, apiBase); // fire-and-forget
+      }
     }
   }
 
@@ -319,12 +441,15 @@
       }
       if (cachedBlob && cachedBlob.size > 1024) {
         try {
-        const metaReady = waitForMetadata(track);
-        audioElement.src = URL.createObjectURL(cachedBlob);
-        audioElement.load();
-        audioElement.playbackRate = track.playbackRate ?? 1.0;
-        await metaReady;
-        return; // Successfully loaded from cache — done.
+          const metaReady = waitForMetadata(track);
+          audioElement.src = URL.createObjectURL(cachedBlob);
+          audioElement.load();
+          audioElement.playbackRate = track.playbackRate ?? 1.0;
+          await metaReady;
+          if (track['slim-hash']) {
+            ensureSlimCached(track, apiBase); // fire-and-forget
+          }
+          return; // Successfully loaded from cache — done.
         } catch {
           // Blob source failed on THIS device — fall through to Tier 2.
           console.warn(`[Player] OPFS blob playback failed for ${track.filename} — falling back to streaming.`);
@@ -374,12 +499,15 @@
             await saveTrackToOpfs(track.hash!, blob);
             //console.log(`[Player] Background OPFS cache complete: ${track.filename}`);
         } catch (e) {
-            // Cache failed, but playback still works this session.
+          // Cache failed, but playback still works this session.
           console.warn(`[Player] Background OPFS cache failed:`, e);
         }
         })();
       }
-
+      // Parallel to audio caching: ensure this track's slim transcript is in OPFS.
+      if (track['slim-hash']) {
+        ensureSlimCached(track, apiBase); // fire-and-forget
+      }
     } catch (err) {
       // ─── INHIBIT: Server unreachable ───
       // This catches BOTH:
@@ -647,7 +775,8 @@
         isSwitching = false; // Always release — success or failure
         setTrackSwitching(false); // Transition finished — release the switch lock
       }
-
+      // If we just switched away from a non-queued detour track, reclaim its slim.
+      pruneSlimCache(buildWantedSlimMap());
       await performPlay();
       return;
     }
@@ -686,13 +815,13 @@
     try {                          // Stream the track (may throw if offline or server unreachable)
       await loadTrack(track);
       } catch (err: any) {
-      // ─── INHIBIT: The resolution failed. Abort playback. ───
+        // ─── INHIBIT: The resolution failed. Abort playback. ───
         console.error('[Player] loadTrack failed, inhibiting track:', err);
         status = 'error';
         errorMessage = err.message || 'Track is not available.'; 
-      track.loading = false;
+        track.loading = false;
         return; // ← The track is NOT added to the queue. No "ghost" track.
-               // currentTrack stays set: the bar shows the error state.
+                // currentTrack stays set: the bar shows the error state.
     } finally {
       isSwitching = false;
       setTrackSwitching(false); // Transition finished — release the switch lock
@@ -701,6 +830,9 @@
     // Track loaded successfully. Clear spinner.
     track.loading = false;
     
+    // If we just switched away from a non-queued detour track, reclaim its slim.
+    pruneSlimCache(buildWantedSlimMap());
+
     await performPlay(); // Trigger play
   }
 
@@ -869,6 +1001,8 @@
         playTrack(nextTrack);
       }
     }
+    // Purge the removed track's slim from OPFS (and manifest) unless still current.
+    pruneSlimCache(buildWantedSlimMap());
   }
 
   /**
@@ -1048,8 +1182,12 @@
       }
     }
     isQueueLoaded = true;
-    commitQueue(); // Sync the store so QueueDrawer sees the restored list immediately
+    commitQueue();   // Sync the store so QueueDrawer sees the restored list immediately
     
+    // Sync companion hashes from catalogue, GC stale OPFS slims, and warm
+    // missing slims for restored queue tracks (fire-and-forget).
+    syncQueueCompanionsAndSlimCache();
+
     if (audioElement) {
       audioElement.volume = volume;
 
@@ -1244,6 +1382,10 @@
           }
         })();
       }
+      // Parallel to background audio caching: fetch and store slim.json.gz.
+      if (track['slim-hash']) {
+        ensureSlimCached(track, apiBase); // fire-and-forget
+      }
     };
 
     window.addEventListener('play-track', handlePlay);
@@ -1294,6 +1436,17 @@
       duration = 0;
     };
     window.addEventListener('preview-discarded', handlePreviewDiscarded);
+
+    // When catalogStore's background revalidation brings in updated companion
+    // hashes (e.g. a newly published or removed transcript), refresh queued
+    // tracks and prune/warm OPFS slims to match.
+    const handleCatalogUpdated = (e: Event) => {
+      const freshTracks = (e as CustomEvent)?.detail?.tracks;
+      if (Array.isArray(freshTracks)) {
+        syncQueueCompanionsAndSlimCache(freshTracks);
+      }
+    };
+    window.addEventListener('catalog-updated', handleCatalogUpdated);
 
     /**
      * Handle "play-track-at": start (or jump to) a track at a specific
@@ -1360,6 +1513,14 @@
     };
     window.addEventListener('play-track-at', handlePlayTrackAt);
 
+    // Retry the retention set when connectivity returns: slims that failed to
+    // fetch while offline (or tracks queued offline) are cached without
+    // requiring a page reload.
+    const handleOnline = () => {
+      syncQueueCompanionsAndSlimCache();
+    };
+    window.addEventListener('online', handleOnline);
+
     return () => {
       window.removeEventListener('play-track', handlePlay);
       window.removeEventListener('add-to-queue', handleAddToQueue);
@@ -1371,7 +1532,8 @@
       window.removeEventListener('toggle-play', handleTogglePlay);
       window.removeEventListener('preview-discarded', handlePreviewDiscarded);
       window.removeEventListener('play-track-at', handlePlayTrackAt);
-
+      window.removeEventListener('catalog-updated', handleCatalogUpdated);
+      window.removeEventListener('online', handleOnline);
     };
   });
 </script>
@@ -1472,6 +1634,8 @@
           +
         </button>
       </div>
+         
+      <TranscriptBadge track={currentTrack} variant="dark" size={18} />
 
       <button onclick={() => desktopQueueOpen.update(v => !v)} class="text-neutral-300 hover:text-white p-1.5 rounded-full hover:bg-white/10" aria-label="Toggle queue">
         <ListMusic size={20} />
@@ -1495,44 +1659,41 @@
          is RESERVED in the layout — page content scrolls to a stop above
          it. z-60 keeps the pill above the maxPlayer overlay (z-50). -->
     <div class="relative h-20">
-      <div class="absolute bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md h-14 bg-[#181818] border border-neutral-800 rounded-full px-4 flex items-center gap-3 z-60 shadow-2xl">
-        <button onclick={togglePlayPause} class="text-white p-1" aria-label="Play/Pause" disabled={!currentTrack}>
-          {#if status === 'playing'}<Pause size={20} fill="currentColor" />{:else if status === 'loading' || status === 'buffering'}<span class="loading-spinner" style="width:20px;height:20px;">⏳</span>{:else}<Play size={20} fill="currentColor" class="ml-0.5" />{/if}
-        </button>
-        <div class="flex-1 min-w-0">
-          {#if status === 'error' && errorMessage}
-            <!-- NEW: visible error state — failures were previously silent -->
-            <div class="text-sm font-medium truncate text-red-400">{errorMessage}</div>
-            <div class="text-xs text-neutral-500 truncate">Playback unavailable</div>
-          {:else}
-            <div class="text-sm font-medium truncate text-white">{currentTrack?.title ?? 'No track'}</div>
-            <div class="text-xs text-neutral-400 truncate">{currentTrack?.speaker ?? ''}</div>
-          {/if}
-        </div>
+      <div class="absolute bottom-4 left-1/2 -translate-x-1/2 w-[calc(100%-2rem)] max-w-md h-14 bg-[#181818] border border-neutral-800 rounded-full px-3.5 flex items-center gap-2.5 z-60 shadow-2xl">
+      <button onclick={togglePlayPause} class="text-white p-1 shrink-0" aria-label="Play/Pause" disabled={!currentTrack}>
+        {#if status === 'playing'}<Pause size={20} fill="currentColor" />{:else if status === 'loading' || status === 'buffering'}<span class="loading-spinner" style="width:20px;height:20px;">⏳</span>{:else}<Play size={20} fill="currentColor" class="ml-0.5" />{/if}
+      </button>
+      <div class="flex-1 min-w-0">
+        {#if status === 'error' && errorMessage}
+          <div class="text-sm font-medium truncate text-red-400">{errorMessage}</div>
+          <div class="text-xs text-neutral-500 truncate">Playback unavailable</div>
+        {:else}
+          <div class="text-sm font-medium truncate text-white">{currentTrack?.title ?? 'No track'}</div>
+          <div class="text-xs text-neutral-400 truncate">{currentTrack?.speaker ?? ''}</div>
+        {/if}
+      </div>
 
-        <!--
-          Playlist toggle (CHANGED).
-          - On the bar: shows track list (replaces maxPlayer if shown)
-          - In trackList: returns to min
-          - Visual state indicates which view is active
-        -->
+      <!-- Compact right cluster: badge renders only for transcribed tracks -->
+      <div class="flex items-center gap-0.5 shrink-0">
+        <TranscriptBadge
+          track={currentTrack}
+          variant="pill"
+          size={16}
+          onNavigate={() => mobileView.set('min')}
+        />
+
         <button 
           onclick={togglePlaylist} 
-          class="text-neutral-300 hover:text-white p-2 {$mobileView === 'list' ? 'text-white bg-white/10' : ''} rounded-full" 
+          class="text-neutral-300 hover:text-white p-1.5 {$mobileView === 'list' ? 'text-white bg-white/10' : ''} rounded-full" 
           aria-label="Toggle queue"
           aria-pressed={$mobileView === 'list'}
         >
           <ListMusic size={18} />
         </button>
 
-        <!--
-          Expand toggle.
-          - On the bar: shows maxPlayer (replaces trackList if shown)
-          - In maxPlayer: returns to min
-        -->
         <button 
           onclick={toggleMaxPlayer} 
-          class="text-neutral-300 hover:text-white p-2 {$mobileView === 'max' ? 'text-white bg-white/10' : ''} rounded-full" 
+          class="text-neutral-300 hover:text-white p-1.5 {$mobileView === 'max' ? 'text-white bg-white/10' : ''} rounded-full" 
           aria-label="Toggle expanded player"
           aria-pressed={$mobileView === 'max'}
         >
@@ -1543,8 +1704,8 @@
           {/if}
         </button>
       </div>
+      </div>
     </div>
-
     <!-- 2. maxPlayer view (only when active) -->
     {#if $mobileView === 'max'}
       <div class="fixed inset-0 bg-[#0e0e0e] z-50 flex flex-col p-6 pb-20">
@@ -1564,6 +1725,16 @@
             {currentTrack?.title ?? 'No track selected'}
           </h1>
           <p class="text-base text-neutral-400">{currentTrack?.speaker ?? ''}</p>
+          {#if currentTrack?.['slim-hash']}
+            <div class="mt-3 flex justify-center">
+              <TranscriptBadge
+                track={currentTrack}
+                variant="dark"
+                size={20}
+                onNavigate={() => mobileView.set('min')}
+              />
+            </div>
+          {/if}
           <!-- NEW: visible error state in the expanded player -->
           {#if status === 'error' && errorMessage}
             <p class="text-sm text-red-400 mt-2">{errorMessage}</p>

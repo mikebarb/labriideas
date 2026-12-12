@@ -2,7 +2,8 @@
 <script lang="ts">
   import { sanitizeKeywords, companionKeywords, hasTranscript, hasAbstract } from '../lib/dataUtils.js';
   import { Download, Pencil, Play, Pause, LoaderCircle, Plus } from '@lucide/svelte';
-  import { FileText, ScrollText } from '@lucide/svelte';
+  import TranscriptBadge from './TranscriptBadge.svelte';
+
   import { isAdmin as isAdminStore } from '../lib/appStatusStore';
 
   // Actions + download spinner come from the shared composable.
@@ -106,23 +107,10 @@
     <!-- Companion badges: derived from the catalogue's machine-managed
          third tier. Rendered as small, muted markers so they read as
          status rather than as editable metadata. -->
-    {#if companionMarks.length > 0}
-      <div class="flex items-center gap-1 shrink-0">
-        {#each companionMarks as mark (mark)}
-          <span
-            class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded
- {mark === 'transcribed'
-                     ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                     : 'bg-amber-100 text-amber-800 border border-amber-300'}"
-            title={mark === 'transcribed'
-              ? 'A transcript is available for this lecture'
-              : 'A published abstract is available for this lecture'}
-          >
-            {mark === 'transcribed' ? 'Transcript' : 'Abstract'}
-          </span>
-        {/each}
-      </div>
-    {/if}
+    <!-- Unified transcript / abstract badge: visible without expanding,
+         plain <a> so ClientRouter keeps playback uninterrupted. -->
+    <TranscriptBadge track={item} variant="light" size={18} />
+
     <!-- NEWPLAY BUTTON -->
     <button
       onclick={handlePlayLocal}
@@ -142,9 +130,14 @@
   </div>
 
   <!-- Expanded content: keywords/category on left, snippet buttons on right -->
+  <!-- Expanded content: category/keywords + actions on one row,
+       published abstract as a full-width block beneath it. -->
   {#if expanded}
     <div class="px-4 pb-4 border-t border-gray-200 pt-4 ml-7">
-      <div class="flex items-start justify-between gap-4">      
+
+      <!-- Row 1: metadata left, actions right -->
+      <div class="flex items-start justify-between gap-4">
+
         <!-- Keywords and category (left) -->
         <div class="flex flex-col gap-2 flex-1 min-w-0">
           {#if categoryText}
@@ -162,35 +155,13 @@
             </div>
           {/if}
         </div>
-        
-        <!-- Published abstract (merged from abstracts.json.gz). -->
-        {#if abstractText}
-          <div class="mt-3">
-            <p class="text-xs uppercase tracking-wide text-gray-400 mb-1">Abstract</p>
-            <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-line">{abstractText}</p>
-          </div>
-        {/if}
 
         <!-- Action buttons (right-aligned) -->
         <div class="flex items-center gap-2 shrink-0">
-                  
-          <!-- Transcript link: plain <a> so Astro's ClientRouter keeps the
-               persisted Player playing uninterrupted across navigation. -->
-          {#if hasTranscriptFile}
-            <a
-              href={`/transcript?file=${encodeURIComponent(item.filename)}`}
-              class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition inline-flex items-center justify-center"
-              aria-label="Open full transcript"
-              title="Open the full transcript"
-            >
-              <ScrollText size={16} />
-            </a>
-          {/if}
-
-          <!-- QUEUE BUTTON: Grayed out if already queued
-            QUEUE BUTTON (NEW): Adds the track to the queue drawer and
-            triggers a background download to OPFS. Does NOT auto-play.
-            Grayed out with a checkmark when the track is already queued.
+          <!--
+            QUEUE BUTTON: adds the track to the queue and triggers a
+            background download to OPFS. Does NOT auto-play. Grayed out
+            with a checkmark when the track is already queued.
           -->
           <button
             onclick={handleQueue}
@@ -198,32 +169,11 @@
             class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition
                     disabled:opacity-50 disabled:cursor-not-allowed"
             aria-label={queued ? 'Already in queue' : 'Add to queue'}
-            title={queued ? 'Already in queue' : 'Add to queue'}
           >
             {#if queued}
               <span class="text-xs">✓</span>
             {:else}
               <Plus size={16} />
-            {/if}
-          </button>
-
-          <!--
-          CHANGED: Built-in download button.
-          Renders a spinner while downloading, otherwise shows the
-          Download icon. Disabled state prevents double-clicks.
-          -->
-          <button
-            onclick={handleDownload}
-            disabled={isDownloading}
-            class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition
-                    disabled:opacity-50 disabled:cursor-wait"
-            aria-label="Download track"
-            title="Download track"
-          >
-            {#if isDownloading}
-              <div class="w-4 h-4 border-2 border-gray-500 border-t-transparent rounded-full animate-spin"></div>
-            {:else}
-              <Download size={16} />
             {/if}
           </button>
 
@@ -235,15 +185,42 @@
             >
               <Pencil size={16} />
             </button>
-            
-           
+
+            <button
+              onclick={handleDownload}
+              disabled={isDownloading}
+              class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition
+                      disabled:opacity-50 disabled:cursor-wait"
+              aria-label="Download track"
+            >
+              {#if isDownloading}
+                <div class="w-4 h-4 border-2 border-gray-500 border-t-transparent rounded-full animate-spin"></div>
+              {:else}
+                <Download size={16} />
+              {/if}
+            </button>
           {/if}
+
           <!-- Optional extra buttons (children snippet) -->
           {#if children}
             {@render children(item)}
           {/if}
         </div>
       </div>
-    </div>     
+
+      <!-- Row 2: published abstract, full width.
+           Merged at runtime from abstracts.json.gz; the catalogue carries
+           only abstract-hash. Placed OUTSIDE the flex row above because
+           prose needs the full width and must not compete with the
+           keyword column for space. -->
+      {#if abstractText}
+        <div class="mt-4 pt-3 border-t border-gray-200">
+          <p class="text-xs uppercase tracking-wide text-gray-400 mb-1">Abstract</p>
+          <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-line">{abstractText}</p>
+        </div>
+      {/if}
+
+    </div>
   {/if}
+
 </div>

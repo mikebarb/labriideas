@@ -1,33 +1,22 @@
 <!-- src/components/TranscriptView.svelte -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { getCachedCatalog } from '../lib/catalogStore.js';
-  import { currentTrackStore, currentTimeStore, statusStore } from '../lib/playerStore.js';
+  import { currentTrackStore, currentTimeStore, statusStore,  trackList } from '../lib/playerStore.js';
   import { ArrowLeft, Play, Pause, LoaderCircle } from '@lucide/svelte';
+  import {
+    cacheSlimBytes,
+    fetchSlimFromNetwork,
+    loadSlimFromCache,
+    type SlimBlock,
+    type SlimPayload,
+  } from '../lib/slimClient';
+
 
   interface Props {
     apiBase: string;
   }
   let { apiBase }: Props = $props();
-
-  // ─── The stt-slim/1 payload ───
-  // Derived from the canonical pack by the publisher. Deliberately
-  // minimal: no tokens, no probabilities, no audit data.
-  interface SlimBlock {
-    t: number;      // seek target in seconds — the truth, not a rounded minute
-    text: string;   // prose for this block
-  }
-  interface SlimPayload {
-    schema: string;
-    source_file: string;
-    stt_sha256: string;
-    text_sha256: string;
-    abstract: string;
-    abstract_sha256: string;
-    reviewed: boolean;
-    duration_seconds: number;
-    blocks: SlimBlock[];
-  }
 
   // ─── State ───
   let filename = $state('');
@@ -35,6 +24,16 @@
   let track: any = $state(null);
   let isLoading = $state(true);
   let errorMessage = $state('');
+  let loadedFromCache = $state(false);
+  // One ref per rendered block, bound via bind:this. An array of refs is used
+  // rather than querying by a data attribute: a missing or renamed
+  // data-block-index would make querySelector return null and the autofocus
+  // would fail silently, with no diagnostic anywhere.
+  let blockEls: (HTMLElement | null)[] = $state([]);
+  // Set true if the reader scrolls while autofocus is still retrying, so we
+  // stop fighting them.
+  let userScrolled = false;
+
   let isPlaying = $derived(
     $currentTrackStore?.filename === filename && $statusStore === 'playing'
   );
@@ -79,50 +78,88 @@
       return;
     }
 
-    try {
-      // 1. Look up the catalogue entry — we need `hash` for OPFS
-      //    caching and the descriptive metadata for the header.
+        try {
+      // 1. Look up the catalogue entry (works offline from localStorage).
       const { tracks } = await getCachedCatalog();
       track = tracks.find((t: any) => t.filename === filename) ?? null;
 
-      // 2. Ask the server for a signed URL to the derived slim artefact.
-      const res = await fetch(
-        `${apiBase}/api/transcript?file=${encodeURIComponent(filename)}`
-      );
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new Error(
-          res.status === 404
-            ? 'No transcript is published for this lecture.'
-            : `Could not reach the transcript service (${res.status}). ${body}`
-        );
-      }
-      const { url } = await res.json();
-
-      // 3. Fetch and decompress the slim artefact directly from R2.
-      const slimRes = await fetch(url);
-      if (!slimRes.ok) throw new Error(`Could not download the transcript (${slimRes.status}).`);
-
-      const buffer = await slimRes.arrayBuffer();
-      let json: any;
-      try {
-        json = JSON.parse(new TextDecoder().decode(buffer));
-      } catch {
-        const ds = new DecompressionStream('gzip');
-        const stream = new Response(buffer).body!.pipeThrough(ds);
-        const blob = await new Response(stream).blob();
-        json = JSON.parse(await blob.text());
+      // 2. AUTHORITATIVE REMOVAL CHECK.
+      if (track && !track['slim-hash']) {
+        throw new Error('No transcript is published for this lecture.');
       }
 
-      if (json?.schema !== 'stt-slim/1') {
-        throw new Error(`Unexpected transcript format: ${json?.schema ?? '(none)'}`);
+      const expectedHash: string | undefined = track?.['slim-hash'] || undefined;
+
+      // 3. Cache-first read. NOTE: no early `return` on the hit path — the
+      //    one-shot autofocus below runs AFTER this try/catch/finally, so an
+      //    early return would silently skip it for every cached transcript.
+      const cached = await loadSlimFromCache(filename, expectedHash);
+      if (cached) {
+        payload = cached.payload;
+        loadedFromCache = true;
+      } else {
+        // 4. Cache miss → fetch from R2 via signed URL.
+        const loaded = await fetchSlimFromNetwork(filename, apiBase, expectedHash);
+        payload = loaded.payload;
+        loadedFromCache = false;
+
+        // 5. Retention rule (I5).
+        const inRetentionSet =
+          $currentTrackStore?.filename === filename ||
+          $trackList.some((t) => t.filename === filename);
+        if (inRetentionSet) {
+          const cacheKey = expectedHash || loaded.computedHash;
+          cacheSlimBytes(filename, cacheKey, loaded.rawGz); // fire-and-forget
+        }
       }
-      payload = json as SlimPayload;
     } catch (err) {
-      errorMessage = err instanceof Error ? err.message : 'Could not load the transcript.';
+      const isOfflineFailure =
+        (typeof navigator !== 'undefined' && !navigator.onLine) ||
+        (err instanceof TypeError && err.message.includes('Failed to fetch'));
+      if (isOfflineFailure) {
+        errorMessage =
+          'You appear to be offline and this transcript is not cached locally. ' +
+          'Add the lecture to your queue while online to read its transcript offline.';
+      } else {
+        errorMessage = err instanceof Error ? err.message : 'Could not load the transcript.';
+      }
     } finally {
       isLoading = false;
     }
+        // ─── One-shot autofocus ───
+    //
+    // Retried across a short window because Astro's ClientRouter performs
+    // scroll restoration AFTER the island hydrates: a scroll issued only in
+    // the first frame would be overridden and the page would silently sit at
+    // the top. Any manual scroll cancels the remaining attempts so the reader
+    // is never dragged back.
+    if (payload) {
+      await tick();
+
+      const onUserIntent = () => {
+        userScrolled = true;
+        stopWatching();
+      };
+      const stopWatching = () => {
+        window.removeEventListener('wheel', onUserIntent);
+        window.removeEventListener('touchstart', onUserIntent);
+        window.removeEventListener('keydown', onUserIntent);
+      };
+
+      window.addEventListener('wheel', onUserIntent, { passive: true });
+      window.addEventListener('touchstart', onUserIntent, { passive: true });
+      window.addEventListener('keydown', onUserIntent);
+
+      const attempt = () => {
+        if (!userScrolled) autofocusActiveBlock();
+      };
+
+      requestAnimationFrame(attempt); // after the current render
+      setTimeout(attempt, 120);       // after the router's scroll restoration
+      setTimeout(attempt, 350);       // after the view-transition settles
+      setTimeout(stopWatching, 700);  // stop retrying either way
+    }
+
   });
 
   /**
@@ -142,6 +179,35 @@
         detail: { track: target, time: block.t, autoplay: true },
       })
     );
+  }
+
+  /**
+   * Jump the transcript to the block matching the live playback position.
+   *
+   * Scope and timing:
+   *  - One-shot per page load. Deliberately NOT a continuous $effect on
+   *    activeBlockIndex, which would yank the page back on every minute
+   *    boundary and make reading ahead impossible.
+   *  - Only when audio is actually playing THIS lecture; otherwise the page
+   *    opens at the top as before.
+   *  - behavior:'auto' rather than 'smooth': a transition or scroll
+   *    restoration can cancel a smooth animation mid-flight, leaving the
+   *    page where it started.
+   *
+   * Returns true when a scroll was actually issued.
+   */
+  function autofocusActiveBlock(): boolean {
+    if (!payload || activeBlockIndex < 0) return false;
+    if ($currentTrackStore?.filename !== filename) return false;
+    // 'buffering' counts as playing: the lecture is the active source and the
+    // reader expects the same landing point.
+    if ($statusStore !== 'playing' && $statusStore !== 'buffering') return false;
+
+    const el = blockEls[activeBlockIndex];
+    if (!el) return false;
+
+    el.scrollIntoView({ block: 'center', behavior: 'auto' });
+    return true;
   }
 
   function togglePlayback() {
@@ -195,6 +261,9 @@
         {#if !payload.reviewed}
           ·<span class="text-amber-600">unreviewed</span>
         {/if}
+        {#if loadedFromCache}
+          · <span class="text-emerald-600">offline ready</span>
+        {/if}
       </span>
     </div>
 
@@ -205,10 +274,11 @@
       </div>
     {/if}
 
-    <!-- Blocks -->
+        <!-- Blocks -->
     <div class="space-y-1">
       {#each payload.blocks as block, i (i)}
         <button
+          bind:this={blockEls[i]}
           onclick={() => seekTo(block)}
           class="w-full text-left flex gap-4 py-2 px-2 rounded transition hover:bg-gray-50 {i === activeBlockIndex ? 'bg-green-50 ring-1 ring-green-300' : ''}"
           aria-label="Play from {formatClock(block.t)}"

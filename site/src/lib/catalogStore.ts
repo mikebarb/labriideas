@@ -265,53 +265,68 @@ async function loadCatalogInternal(): Promise<any[]> {
 // and localStorage. This is fire-and-forget — the caller doesn't
 // wait for the result.
 
-let revalidationInProgress = false;
+// Single-flight, but SHARED rather than bail-out. Concurrent callers join
+// one in-flight revalidation instead of returning immediately with nothing
+// done. That distinction matters because refreshCatalog() must be able to
+// await a revalidation it did not start; a bare boolean would let it resolve
+// before any fetch had happened.
+let revalidationInFlight: Promise<void> | null = null;
 
-async function backgroundRevalidate(): Promise<void> {
-  if (revalidationInProgress) return;
-  revalidationInProgress = true;
+function backgroundRevalidate(): Promise<void> {
+  if (revalidationInFlight) return revalidationInFlight;
 
-  try {
-    const clientVersion = getCatalogVersion();
+  revalidationInFlight = (async () => {
+    try {
+      const clientVersion = getCatalogVersion();
 
-    // Revalidate catalog and abstracts in parallel.
-    const [catalogRes, updatedAbstracts] = await Promise.all([
-      fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`)
-        .catch(() => null),
-      revalidateAbstracts(),
-    ]);
+      // Revalidate catalog and abstracts in parallel.
+      const [catalogRes, updatedAbstracts] = await Promise.all([
+        fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`)
+          .catch(() => null),
+        revalidateAbstracts(),
+      ]);
 
-    let catalogChanged = false;
-    let newCatalogBase64: string | null = null;
+      let catalogChanged = false;
+      let newCatalogBase64: string | null = null;
 
-    if (catalogRes && catalogRes.status !== 304 && catalogRes.ok) {
-      const arrayBuffer = await catalogRes.arrayBuffer();
-      const newETag = catalogRes.headers.get('ETag') || '';
-      newCatalogBase64 = arrayBufferToBase64(arrayBuffer);
-      await writeCatalogCache(newCatalogBase64, newETag);
-      catalogChanged = true;
+      if (catalogRes && catalogRes.status !== 304 && catalogRes.ok) {
+        const arrayBuffer = await catalogRes.arrayBuffer();
+        const newETag = catalogRes.headers.get('ETag') || '';
+        newCatalogBase64 = arrayBufferToBase64(arrayBuffer);
+        await writeCatalogCache(newCatalogBase64, newETag);
+        catalogChanged = true;
+      }
+
+      if (catalogChanged && newCatalogBase64) {
+        await inflateBase64ToCatalog(
+          newCatalogBase64,
+          updatedAbstracts ?? window.__LABRI_ABSTRACTS__
+        );
+        window.dispatchEvent(new CustomEvent('catalog-updated', {
+          detail: { tracks: window.__LABRI_CATALOG__ }
+        }));
+      } else if (updatedAbstracts && window.__LABRI_CATALOG__) {
+        // Catalog itself was 304, but a new abstract index arrived: re-merge
+        // and notify mounted search components.
+        window.__LABRI_CATALOG__ = mergeAbstracts(window.__LABRI_CATALOG__, updatedAbstracts);
+        window.dispatchEvent(new CustomEvent('catalog-updated', {
+          detail: { tracks: window.__LABRI_CATALOG__ }
+        }));
+      }
+    } catch (err) {
+      if (!(err instanceof TypeError && err.message === 'Failed to fetch')) {
+        console.warn('Background revalidation failed:', err);
+      }
     }
+  })();
 
-    if (catalogChanged && newCatalogBase64) {
-      await inflateBase64ToCatalog(newCatalogBase64, updatedAbstracts ?? window.__LABRI_ABSTRACTS__);
-      window.dispatchEvent(new CustomEvent('catalog-updated', {
-        detail: { tracks: window.__LABRI_CATALOG__ }
-      }));
-    } else if (updatedAbstracts && window.__LABRI_CATALOG__) {
-      // Catalog itself was 304, but a new abstract index arrived: re-merge
-      // and notify mounted search components.
-      window.__LABRI_CATALOG__ = mergeAbstracts(window.__LABRI_CATALOG__, updatedAbstracts);
-      window.dispatchEvent(new CustomEvent('catalog-updated', {
-        detail: { tracks: window.__LABRI_CATALOG__ }
-      }));
-    }
-  } catch (err) {
-    if (!(err instanceof TypeError && err.message === 'Failed to fetch')) {
-      console.warn('Background revalidation failed:', err);
-    }
-  } finally {
-    revalidationInProgress = false;
-  }
+  // Clear the handle when settled, resolved or rejected.
+  void revalidationInFlight.then(
+    () => { revalidationInFlight = null; },
+    () => { revalidationInFlight = null; }
+  );
+
+  return revalidationInFlight;
 }
 
 // Call this if an admin updates the catalog and you need to force a refresh.
@@ -320,4 +335,34 @@ async function backgroundRevalidate(): Promise<void> {
 export function clearCatalogMemoryCache() {
   window.__LABRI_CATALOG__ = undefined;
   clearAbstractsMemoryCache();
+}
+
+/**
+ * Forces an immediate catalogue + abstract-index refresh and dispatches
+ * `catalog-updated` when anything changed.
+ *
+ * This is `backgroundRevalidate` made awaitable and public. The admin write
+ * paths — transcript upload and transcript removal — need the refresh to have
+ * COMPLETED before they can honestly report success, and the event is what
+ * lets Player.svelte re-sync companion hashes onto queued and playing tracks.
+ *
+ * WHY IT IS NEEDED: an admin write patches catalog.json.gz and
+ * abstracts.json.gz in R2, but nothing tells the browser. Its cached copy
+ * keeps reporting the old slim-hash, so TranscriptBadge renders nothing and
+ * the offline slim is never fetched. A page reload fixed it because mount
+ * refetches; this closes the gap without one.
+ *
+ * RESIDUAL EDGE: if a revalidation started an instant before the caller's
+ * write reached the server, its response may predate the write. Awaiting any
+ * in-flight promise first means our own fetch starts after the call, which
+ * makes that window as small as it can be without a server-side sequence
+ * number. Acceptable: the next mount or reconnection catches up.
+ */
+export async function refreshCatalog(): Promise<void> {
+  // Wait out a revalidation that began before this call, so ours cannot be
+  // collapsed into a response that predates the write.
+  if (revalidationInFlight) {
+    await revalidationInFlight.catch(() => undefined);
+  }
+  await backgroundRevalidate();
 }

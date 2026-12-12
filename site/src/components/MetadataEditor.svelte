@@ -6,7 +6,7 @@
   // auto-clears it if the session has expired.
   import { authClient } from '../lib/authClient';
   // Catalog source for the editable-field whitelist (see below).
-  import { getCachedCatalog, clearCatalogMemoryCache } from '../lib/catalogStore';
+  import { getCachedCatalog, refreshCatalog } from '../lib/catalogStore';
 
   type Props = {
     track: any | null;
@@ -31,9 +31,33 @@
   let sttMessage = $state('');
   let sttFileInput: HTMLInputElement | undefined = $state();
 
+  // Live companion fields for the Transcript panel.
+  //
+  // `track` is a prop holding a snapshot supplied by the parent. After an
+  // upload or removal the published catalogue changes but the prop does not,
+  // so reading track[...] in the panel would keep showing the pre-write state
+  // ("No transcript published" immediately after uploading one). This local
+  // copy is refreshed from the catalogue after each write.
+  let companion = $state({
+    'stt-hash': '',
+    'slim-hash': '',
+    'abstract-hash': '',
+    'stt-reviewed': '',
+  });
+
+  function syncCompanionFrom(t: any) {
+    companion = {
+      'stt-hash': t?.['stt-hash'] ?? '',
+      'slim-hash': t?.['slim-hash'] ?? '',
+      'abstract-hash': t?.['abstract-hash'] ?? '',
+      'stt-reviewed': t?.['stt-reviewed'] ?? '',
+    };
+  }
+
   $effect(() => {
     if (track) {
       editableMetadata = { ...track };
+      syncCompanionFrom(track);
       isSaved = false;
       errorMessage = '';
     }
@@ -273,11 +297,29 @@
         if (sttFileInput) sttFileInput.value = '';
         pendingSTTFile = null;
         isSTTFilePicked = false;
-        // Force the parent's cached catalogue to re-fetch on next use.
-        clearCatalogMemoryCache();
+        // Re-fetch catalogue AND abstract index, then dispatch
+        // 'catalog-updated'. Player.svelte subscribes and re-syncs companion
+        // hashes onto queued/playing tracks, so the transcript badge appears
+        // in the player bar and queue drawer without a reload — and the slim
+        // is background-cached for offline reading straight away.
+        //
+        // Replaces clearCatalogMemoryCache(): clearing left the catalogue
+        // EMPTY with no event, so nothing could react to the change.
+        //
+        // `isUploadingSTT` stays true until this resolves (the finally block
+        // clears it), so the button spinner honestly covers the refresh.
+        await refreshCatalog();
+        const fresh = (window.__LABRI_CATALOG__ ?? []).find(
+          (t: any) => t.filename === track.filename
+        );
+        if (fresh) syncCompanionFrom(fresh);
       } else if (data.status === 'partial') {
         sttError = data.detail || 'Partial upload — refresh and retry to complete.';
-        clearCatalogMemoryCache();
+        await refreshCatalog();
+        const fresh = (window.__LABRI_CATALOG__ ?? []).find(
+          (t: any) => t.filename === track.filename
+        );
+        if (fresh) syncCompanionFrom(fresh);
       } else {
         sttError = `Unknown response status: ${data.status ?? '(missing)'}`;
       }
@@ -321,10 +363,21 @@
       const data = await response.json();
       if (data.status === 'success') {
         sttMessage = 'Transcript removed.';
-        clearCatalogMemoryCache();
+        // Same refresh-on-write rule as the upload path: the badge must
+        // disappear and Player's sweep must purge the cached slim, neither of
+        // which happens without 'catalog-updated'.
+        await refreshCatalog();
+        const fresh = (window.__LABRI_CATALOG__ ?? []).find(
+          (t: any) => t.filename === track.filename
+        );
+        if (fresh) syncCompanionFrom(fresh);
       } else if (data.status === 'partial') {
         sttError = data.detail || 'Partial removal — refresh and retry to complete.';
-        clearCatalogMemoryCache();
+        await refreshCatalog();
+        const fresh = (window.__LABRI_CATALOG__ ?? []).find(
+          (t: any) => t.filename === track.filename
+        );
+        if (fresh) syncCompanionFrom(fresh);
       } else {
         sttError = `Unknown response status: ${data.status ?? '(missing)'}`;
       }
@@ -359,24 +412,24 @@
     <div class="mt-4 p-3 bg-slate-900/60 border border-slate-700 rounded text-xs shrink-0">
       <h4 class="text-sm font-bold text-cyan-400 mb-2">Transcript</h4>
 
-      {#if track['stt-hash']}
+      {#if companion['stt-hash']}
         <!-- Existing transcript: show the short identity + controls -->
         <div class="grid grid-cols-[7rem_1fr] gap-x-2 gap-y-1 text-slate-400 mb-2">
-          <span>STT hash</span><span class="font-mono text-slate-300">{track['stt-hash'].substring(0, 16)}…</span>
-          <span>Slim hash</span><span class="font-mono text-slate-300">{(track['slim-hash'] ?? '').substring(0, 16)}{#if track['slim-hash']}…{/if}</span>
+          <span>STT hash</span><span class="font-mono text-slate-300">{companion['stt-hash'].substring(0, 16)}…</span>
+          <span>Slim hash</span><span class="font-mono text-slate-300">{(companion['slim-hash'] ?? '').substring(0, 16)}{#if track['slim-hash']}…{/if}</span>
           <span>Abstract</span>
           <span class="text-slate-300">
-            {#if track['abstract-hash']}
-              present ({(track['abstract-hash']).substring(0, 16)}…)
+            {#if companion['abstract-hash']}
+              present ({(companion['abstract-hash']).substring(0, 16)}…)
             {:else}
               none
             {/if}
           </span>
           <span>Review</span>
           <span>
-            {#if track['stt-reviewed'] === 'true'}
+            {#if companion['stt-reviewed'] === 'true'}
               <span class="text-green-400">Reviewed</span>
-            {:else if track['stt-reviewed'] === 'false'}
+            {:else if companion['stt-reviewed'] === 'false'}
               <span class="text-yellow-400">Unreviewed</span>
             {:else}
               <span class="text-slate-500">(unknown)</span>

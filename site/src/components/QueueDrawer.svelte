@@ -8,6 +8,7 @@
   } from '../lib/playerStore.ts';
   import type { Track } from '../lib/types.ts';
   import { isAdmin as isAdminStore } from '../lib/appStatusStore';
+  import TranscriptBadge from './TranscriptBadge.svelte';
 
   // CHANGED: Import the download function from the new library location.
   // Previously, downloads were triggered via a custom DOM event to Player.
@@ -219,11 +220,12 @@
           data-row-filename={track.filename}
           role="button"
           tabindex="0"
-          class="group flex items-center gap-3 p-2 rounded-md cursor-pointer transition hover:bg-white/5
+          class="group flex items-center gap-2 p-2 rounded-md cursor-pointer transition hover:bg-white/5
                  focus:bg-white/10 focus:outline-none focus:ring-2 focus:ring-[#1db954]/30
                  {isCurrent ? 'bg-white/10' : ''} 
                  {isBeingDragged ? 'opacity-40 scale-[0.98]' : ''}"
           onclick={(e) => {
+            if ((e.target as HTMLElement).closest('a')) return;
             (e.currentTarget as HTMLElement).focus();
             playTrack(track);
           }}
@@ -263,6 +265,17 @@
               </div>
             {/if}
           </div>
+
+          <TranscriptBadge
+            {track}
+            variant="dark"
+            size={16}
+            onNavigate={() => {
+              // On mobile, close the full-area queue overlay so it does not
+              // obscure the newly navigated transcript page.
+              if (window.innerWidth < 768) mobileView.set('min');
+            }}
+          />
 
           <button
             class="text-neutral-400 hover:text-white p-1.5 rounded hover:bg-white/10 

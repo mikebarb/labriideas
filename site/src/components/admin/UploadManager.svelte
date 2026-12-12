@@ -2,7 +2,7 @@
   import SparkMD5 from 'spark-md5';
   import { onMount, onDestroy } from 'svelte';
   import MetadataForm from '../MetadataForm.svelte';
-  import { getCatalog, clearCatalogMemoryCache } from '../../lib/catalogStore';
+  import { getCatalog, refreshCatalog } from '../../lib/catalogStore';
   // NEW: authenticated transport. /api/upload-track is behind authMiddleware,
   // so the upload MUST carry the Bearer token or it 401s at the gate.
   import { authClient } from '../../lib/authClient';
@@ -466,7 +466,19 @@
   // Refreshes the in-memory catalog after any write so consecutive uploads
   // in the same session see the newly uploaded track/companion immediately.
   async function refreshLocalCatalog() {
-    clearCatalogMemoryCache();
+    // Re-fetch the published catalogue AND abstract index, then dispatch
+    // 'catalog-updated'. The dispatch is the part that matters beyond this
+    // component: Player.svelte subscribes and re-syncs companion hashes onto
+    // queued and playing tracks, so transcript badges appear without a reload.
+    //
+    // The previous clearCatalogMemoryCache() + getCatalog() pair refreshed
+    // this component's local copy but dispatched nothing, leaving every other
+    // subscriber holding the pre-upload hashes until the next page load.
+    await refreshCatalog();
+
+    // Re-read for this component's own duplicate checks and metadata template.
+    // refreshCatalog() has just repopulated the memory cache, so this is a
+    // memory hit, not a second network round trip.
     try {
       const tracksArray = await getCatalog();
       catalog = { tracks: tracksArray };

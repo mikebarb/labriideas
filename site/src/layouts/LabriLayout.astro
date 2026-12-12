@@ -70,6 +70,36 @@ const showMegaMenu = isHome;
 			apiBase={import.meta.env.PUBLIC_API_BASE_URL} 
 			/>
 		</div>
+		<script>
+			// ─── Service worker registration (offline app shell) ───
+			//
+			// Registers /sw.js so navigations can be served from cache when the
+			// network is unavailable. Astro's ClientRouter performs soft
+			// navigation by fetching the target HTML, so without a worker every
+			// offline navigation dies at the document fetch — before the page's
+			// own logic (and the OPFS slim cache) ever runs.
+			//
+			// PROD-only: under the Vite dev server a worker would shadow HMR and
+			// serve stale modules. Test offline behaviour against `npm run
+			// preview`, which serves the real build on localhost (service
+			// workers require HTTPS or localhost).
+			//
+			// This script is bundled as a module and executes once per full page
+			// load; ClientRouter navigations do not re-run it, and re-registering
+			// the same scope would be a harmless no-op anyway.
+			if ('serviceWorker' in navigator && import.meta.env.PROD) {
+				const register = () => {
+					navigator.serviceWorker
+						.register('/sw.js', { scope: '/' })
+						.then((reg) => console.log('[SW] registered, scope:', reg.scope))
+						.catch((err) => console.warn('[SW] registration failed:', err));
+				};
 
+				// readyState is 'complete' only if this module somehow ran after
+				// load (it should not, but a future layout change could defer it).
+				if (document.readyState === 'complete') register();
+				else window.addEventListener('load', register);
+			}
+		</script>
 	</body>
 </html>

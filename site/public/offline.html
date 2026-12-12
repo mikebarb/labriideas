@@ -3,14 +3,27 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Offline | L'Abri Ideas Library</title>
 </head>
-<body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background-color: #f3f4f6;">
-    <div style="text-align: center; padding: 20px;">
-        <h1>You're offline</h1>
-        <p>The library is still available.</p>
-        <p>Search and your downloaded tracks are working.</p>
-        <button onclick="window.history.back()">Go Back</button>
+<body style="font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background-color: #f3f4f6; color: #111827;">
+    <div style="text-align: center; padding: 24px; max-width: 28rem;">
+        <h1 style="font-size: 1.5rem; margin-bottom: 0.75rem;">You're offline</h1>
+        <p style="margin-bottom: 0.5rem;">This page isn't available without a connection.</p>
+        <p style="color: #4b5563; font-size: 0.875rem; margin-bottom: 1.5rem;">
+            Anything already playing keeps playing. Transcripts for lectures in your
+            queue remain readable if they were opened while you were online.
+        </p>
+        <div style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap;">
+            <button onclick="window.history.back()"
+                    style="padding: 8px 16px; border-radius: 6px; border: 1px solid #d1d5db; background: #ffffff; cursor: pointer; font: inherit;">
+                Go back
+            </button>
+            <a href="/"
+               style="padding: 8px 16px; border-radius: 6px; background: #1db954; color: #ffffff; text-decoration: none; font: inherit;">
+                Reload the library
+            </a>
+        </div>
     </div>
 </body>
 </html>
