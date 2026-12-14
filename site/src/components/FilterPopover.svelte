@@ -7,9 +7,20 @@
     onToggle: (val: string) => void;
     color?: string;
     stale?: string[];
+    /**
+     * Notifies the parent when this popover opens or closes.
+     *
+     * The parent uses it to compute the option list ONLY while the popover is
+     * visible: getNarrowedPool() runs _applyConstraints over the whole
+     * catalogue, so gating on open state removes that cost entirely for the
+     * common case where no popover is on screen.
+     *
+     * One-way: the parent is told, never controls. `open` remains internal.
+     */
+    onOpenChange?: (isOpen: boolean) => void;
   }
 
-  let { label, options, selected, onToggle, color = 'bg-gray-100', stale = [] }: Props = $props();
+  let { label, options, selected, onToggle, color = 'bg-gray-100', stale = [], onOpenChange }: Props = $props();
   let open = $state(false);
   let filterText = $state('');
 
@@ -46,6 +57,23 @@
     onToggle(val);
   }
 
+  /**
+   * The only place `open` is written.
+   *
+   * There are two mutation sites — the trigger click and the click-outside
+   * handler — and routing both through here means a future third site cannot
+   * silently skip the notification.
+   *
+   * The `open === next` guard matters: click-outside fires on every document
+   * click, including while already closed, and notifying on those would make
+   * the parent recompute state pointlessly.
+   */
+  function setOpen(next: boolean) {
+    if (open === next) return;
+    open = next;
+    onOpenChange?.(next);
+  }
+
   function clearAll(event: MouseEvent) {
     // Prevent the click from bubbling up to the parent <button> 
     // which would also open the popover.
@@ -58,7 +86,7 @@
   function handleClickOutside(node: HTMLElement) {
     const handleClick = (event: MouseEvent) => {
       if (!node.contains(event.target as Node)) {
-        open = false;
+        setOpen(false);
       }
     };
     document.addEventListener('click', handleClick, true);
@@ -82,7 +110,7 @@
 <div class="relative" use:handleClickOutside>
   <button
   type="button"
-  onclick={() => (open = !open)}
+  onclick={() => setOpen(!open)}
   class="border px-3 py-1.5 rounded text-sm font-medium bg-white hover:bg-gray-50 flex items-center gap-2 min-w-26 justify-between"
 >
   <!-- LEFT SIDE: Clear (X) and Label -->

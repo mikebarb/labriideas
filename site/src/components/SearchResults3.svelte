@@ -23,7 +23,16 @@
   let selectedKeywords: string[] = $state([]);
 
   let includeAbstract: boolean = $state(false);
-
+  // The phrase handed to the cards for abstract highlighting. Derived from the
+  // trimmed query so each keystroke/URL hydration produces one value shared by
+  // every rendered card, rather than each card re-trimming on its own.
+  //
+  // Independent of `includeAbstract` by design: if the toggle is off the
+  // abstract cannot be WHY the track matched, so a phrase occurrence in the
+  // prose is still useful to the reader, and tying it to the toggle would make
+  // the highlight appear and disappear on an unrelated control.
+  const highlightPhrase = $derived(query.trim());
+  
   onMount(() => {
     loadCatalog();
     const handleCatalogUpdated = (event: Event) => {
@@ -102,5 +111,5 @@
     <div class="text-sm text-gray-500 italic">Loading catalog...</div>
   </div>
 {:else}
-  <SearchResultsDisplay tracks={filteredTracks} {apiBase} />
+  <SearchResultsDisplay tracks={filteredTracks} {apiBase}  {highlightPhrase} {includeAbstract} />
 {/if}

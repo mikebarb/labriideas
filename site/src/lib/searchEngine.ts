@@ -266,7 +266,7 @@ export function getNarrowedPool(
     speakers: dimension === 'speakers' ? [] : params.speakers,
     categories: dimension === 'categories' ? [] : params.categories,
     keywords: dimension === 'keywords' ? [] : params.keywords,
-     includeAbstract: params.includeAbstract
+    includeAbstract: params.includeAbstract
   };
   
   // Find tracks that pass the OTHER constraints

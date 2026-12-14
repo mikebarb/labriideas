@@ -12,15 +12,39 @@
   import { isTrackSwitching } from '../lib/transition.svelte.js';
   import { currentTrackStore, statusStore, trackList } from '../lib/playerStore.js';
 
+  import { buildHighlightSegments, countOccurrences } from '../lib/highlight.js';
+
   interface Props {
     item: any;
     expanded?: boolean;
     ontoggle?: (filename: string) => void;
     children?: import('svelte').Snippet<[any]>;
     apiBase?: string;
+     /**
+     * Phrase to highlight inside the expanded abstract. '' (the default)
+     * renders plain text, which is what the collapsed-card and RankedSearch
+     * paths get.
+     */
+    highlightPhrase?: string;
+     /**
+     * True when the Abstract search toggle is on.
+     *
+     * The match count is shown only then: with the toggle off, the abstract
+     * did not participate in matching, so a count beside the badge could be
+     * misread as the reason the result appeared.
+     */
+    includeAbstract?: boolean;
   }
 
-  let { item, expanded = false, ontoggle, children, apiBase = '' }: Props = $props();
+   let {
+    item,
+    expanded = false,
+    ontoggle,
+    children,
+    apiBase = '',
+    highlightPhrase = '',
+    includeAbstract = false,
+  }: Props = $props();
 
   const keywords = $derived(sanitizeKeywords(item.keywords ?? []));
   const categoryText = $derived(formatCategory(item.category));
@@ -35,6 +59,21 @@
   // The published abstract, merged in from abstracts.json.gz.
   const abstractText = $derived(
     typeof item.abstract === 'string' ? item.abstract.trim() : ''
+  );
+  
+  // Occurrences of the search phrase in the published abstract, rendered as
+  // a superscript on the transcript badge. Lets the reader see that the
+  // phrase appears in the prose without expanding the card.
+  //
+  // Guarded on includeAbstract: with the toggle off the abstract was not
+  // part of the search haystack, so a count would imply a match reason that
+  // does not exist. (To show the count whenever the phrase occurs, toggle or
+  // not, drop the includeAbstract term from the guard — the count would then
+  // always equal the number of highlights in the expanded panel.)
+  const abstractMatchCount = $derived(
+    includeAbstract && abstractText.length > 0 && highlightPhrase.trim().length > 0
+      ? countOccurrences(abstractText, highlightPhrase)
+      : 0
   );
 
   // Visual state (native $store auto-subscription — reliable here)
@@ -109,7 +148,12 @@
          status rather than as editable metadata. -->
     <!-- Unified transcript / abstract badge: visible without expanding,
          plain <a> so ClientRouter keeps playback uninterrupted. -->
-    <TranscriptBadge track={item} variant="light" size={18} />
+    <TranscriptBadge
+      track={item}
+      variant="light"
+      size={18}
+      matchCount={abstractMatchCount}
+    />
 
     <!-- NEWPLAY BUTTON -->
     <button
@@ -212,14 +256,23 @@
            Merged at runtime from abstracts.json.gz; the catalogue carries
            only abstract-hash. Placed OUTSIDE the flex row above because
            prose needs the full width and must not compete with the
-           keyword column for space. -->
+           keyword column for space.
+
+           Segments, not {@html}: abstract content renders as text nodes, so
+           it can never become markup. {#each} keeps whitespace-pre-line
+           working because the segments are the <p>'s own text children.
+           The tags are deliberately written on one line — a newline between
+           the {#if} branches would become a text node and inject stray
+           spaces mid-abstract. -->
       {#if abstractText}
+        {@const abstractSegments = buildHighlightSegments(abstractText, highlightPhrase)}
         <div class="mt-4 pt-3 border-t border-gray-200">
           <p class="text-xs uppercase tracking-wide text-gray-400 mb-1">Abstract</p>
-          <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-line">{abstractText}</p>
+          <p class="text-sm text-gray-700 leading-relaxed whitespace-pre-line">
+            {#each abstractSegments as seg, i (i)}{#if seg.hit}<mark class="bg-yellow-200 text-gray-900 rounded-sm px-0.5">{seg.text}</mark>{:else}{seg.text}{/if}{/each}
+          </p>
         </div>
       {/if}
-
     </div>
   {/if}
 

@@ -1,5 +1,6 @@
 // src/lib/abstractStore.ts
 import { arrayBufferToBase64, inflateBase64Json, inflateGzipJson } from './gzip';
+import { normalizeETag } from './etag';
 
 declare global {
   interface Window {
@@ -34,6 +35,10 @@ function clearCache(): void {
   localStorage.removeItem(CACHE_VERSION_KEY);
 }
 
+function getAbstractsVersion(): string {
+  return normalizeETag(localStorage.getItem(CACHE_VERSION_KEY));
+}
+
 function toMap(payload: any): Map<string, { abstract: string; hash: string }> {
   const map = new Map<string, { abstract: string; hash: string }>();
   const list: AbstractEntry[] = Array.isArray(payload?.abstracts) ? payload.abstracts : [];
@@ -48,11 +53,11 @@ function toMap(payload: any): Map<string, { abstract: string; hash: string }> {
 }
 
 async function loadInternal(): Promise<Map<string, { abstract: string; hash: string }>> {
-  const clientVersion = localStorage.getItem(CACHE_VERSION_KEY) || '';
+  const clientVersion = getAbstractsVersion();
 
   try {
     const res = await fetch(
-      `${import.meta.env.PUBLIC_API_BASE_URL}/api/abstracts?version=${clientVersion}`
+      `${import.meta.env.PUBLIC_API_BASE_URL}/api/abstracts?version=${encodeURIComponent(clientVersion)}`
     );
 
     if (res.status === 304) {
@@ -72,7 +77,7 @@ async function loadInternal(): Promise<Map<string, { abstract: string; hash: str
     if (!res.ok) throw new Error(`Server returned ${res.status}`);
 
     const arrayBuffer = await res.arrayBuffer();
-    const newETag = res.headers.get('ETag') || `local-${Date.now()}`;
+    const newETag = normalizeETag(res.headers.get('ETag')) || `local-${Date.now()}`;
     writeCache(arrayBufferToBase64(arrayBuffer), newETag);
 
     return toMap(await inflateGzipJson(arrayBuffer));
@@ -141,15 +146,15 @@ export async function getCachedAbstracts(): Promise<Map<string, { abstract: stri
  */
 export async function revalidateAbstracts(): Promise<Map<string, { abstract: string; hash: string }> | null> {
   try {
-    const clientVersion = localStorage.getItem(CACHE_VERSION_KEY) || '';
+    const clientVersion = getAbstractsVersion();
     const res = await fetch(
-      `${import.meta.env.PUBLIC_API_BASE_URL}/api/abstracts?version=${clientVersion}`
+      `${import.meta.env.PUBLIC_API_BASE_URL}/api/abstracts?version=${encodeURIComponent(clientVersion)}`
     );
     if (res.status === 304) return null;
     if (!res.ok) return null;
 
     const arrayBuffer = await res.arrayBuffer();
-    const newETag = res.headers.get('ETag') || `local-${Date.now()}`;
+    const newETag = normalizeETag(res.headers.get('ETag')) || `local-${Date.now()}`;
     writeCache(arrayBufferToBase64(arrayBuffer), newETag);
 
     const map = toMap(await inflateGzipJson(arrayBuffer));

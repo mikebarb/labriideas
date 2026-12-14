@@ -10,6 +10,7 @@ declare global {
 import { getAbstracts, getCachedAbstracts, revalidateAbstracts, 
          mergeAbstracts, clearAbstractsMemoryCache } from './abstractStore';
 import { base64ToArrayBuffer, arrayBufferToBase64, inflateGzipJson } from './gzip';
+import { normalizeETag } from './etag';
 
 // ─── Online/Offline Revalidation ───
 // When the browser comes back online, check if we have a cached
@@ -48,9 +49,8 @@ async function clearCatalogCache(): Promise<void> {
 
 // Public getter so the admin page or future SW can read the current version
 export function getCatalogVersion(): string {
-  return localStorage.getItem('catalog_version') || '';
+  return normalizeETag(localStorage.getItem('catalog_version'));
 }
-
 
 // Inflates a Base64 gzipped string into the catalog array and stores it in memory.
 //
@@ -194,11 +194,11 @@ export async function getCachedCatalog(): Promise<{ tracks: any[]; isStale: bool
 // ----------------------------------------------------------------------------------     
 // Your exact pipeline, adapted to return data instead of setting a Svelte variable
 async function loadCatalogInternal(): Promise<any[]> {
-  const clientVersion = localStorage.getItem('catalog_version') || "";
+  const clientVersion = getCatalogVersion();
   console.log("catalogStore - clientVersion: ", clientVersion);
   
   try {
-    const res = await fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`);
+    const res = await fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${encodeURIComponent(clientVersion)}`);
     console.log("catalogStore - response: ", res  );
     // 304 means our cache is perfectly valid
     if (res.status === 304) {
@@ -232,7 +232,7 @@ async function loadCatalogInternal(): Promise<any[]> {
 
     // New version found (Status 200)
     const arrayBuffer = await res.arrayBuffer();
-    const newETag = res.headers.get('ETag');
+    const newETag = normalizeETag(res.headers.get('ETag'));
     // Save to localStorage
     const base64Data = arrayBufferToBase64(arrayBuffer);
     localStorage.setItem('catalog_data', base64Data);
@@ -281,7 +281,7 @@ function backgroundRevalidate(): Promise<void> {
 
       // Revalidate catalog and abstracts in parallel.
       const [catalogRes, updatedAbstracts] = await Promise.all([
-        fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${clientVersion}`)
+        fetch(`${import.meta.env.PUBLIC_API_BASE_URL}/api/catalog?version=${encodeURIComponent(clientVersion)}`)
           .catch(() => null),
         revalidateAbstracts(),
       ]);
@@ -291,7 +291,7 @@ function backgroundRevalidate(): Promise<void> {
 
       if (catalogRes && catalogRes.status !== 304 && catalogRes.ok) {
         const arrayBuffer = await catalogRes.arrayBuffer();
-        const newETag = catalogRes.headers.get('ETag') || '';
+        const newETag = normalizeETag(catalogRes.headers.get('ETag')) || `local-${Date.now()}`;
         newCatalogBase64 = arrayBufferToBase64(arrayBuffer);
         await writeCatalogCache(newCatalogBase64, newETag);
         catalogChanged = true;

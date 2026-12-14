@@ -931,6 +931,30 @@ func deployStatusHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"state": state, "message": message})
 }
 
+// normalizeETag strips surrounding whitespace, any RFC 7232 weak prefix
+// ("W/"), and surrounding double quotes so ETag equality is resilient across
+// proxies, R2's quoted ETags, and clients that send unquoted hex tokens.
+//
+// The HTTP ETag response header is still emitted verbatim (quoted) per RFC 7232;
+// normalization is used only for comparison.
+func normalizeETag(etag string) string {
+	s := strings.TrimSpace(etag)
+	s = strings.TrimPrefix(s, "W/")
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, `"`)
+	s = strings.TrimSuffix(s, `"`)
+	return strings.TrimSpace(s)
+}
+
+// etagsMatch reports whether a client-supplied version token matches the
+// authoritative R2 ETag. Rejects empty tokens (including `""`) so a blank
+// version can never produce a false 304.
+func etagsMatch(clientVersion, r2ETag string) bool {
+	c := normalizeETag(clientVersion)
+	r := normalizeETag(r2ETag)
+	return c != "" && c == r
+}
+
 // catalogHandler streams the compressed catalog.json.gz with 304 ETag revalidation.
 func catalogHandler(w http.ResponseWriter, r *http.Request) {
 	//log.Println("called catalogHandler")
@@ -957,11 +981,18 @@ func catalogHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r2ETag := *head.ETag
-	//fmt.Printf("catalogHandler - r2ETag: %s\n", r2ETag)
-	// 2. If client version matches R2 ETag, they are up to date!
-	if clientVersion == r2ETag {
-		//fmt.Println("catalogHandler - client is up to date")
+	var r2ETag string
+	if head.ETag != nil {
+		r2ETag = *head.ETag
+	}
+
+	// Tell browsers and intermediate caches to revalidate on every request
+	// rather than heuristically caching a cold-start ?version= response.
+	w.Header().Set("Cache-Control", "no-cache")
+
+	// 2. If client version matches R2 ETag (quoted, unquoted, or weak), up to date!
+	if etagsMatch(clientVersion, r2ETag) {
+		w.Header().Set("ETag", r2ETag)
 		w.WriteHeader(http.StatusNotModified) // 304
 		return
 	}
@@ -1024,9 +1055,16 @@ func abstractsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r2ETag := *head.ETag
-	if clientVersion == r2ETag {
-		w.WriteHeader(http.StatusNotModified)
+	var r2ETag string
+	if head.ETag != nil {
+		r2ETag = *head.ETag
+	}
+
+	w.Header().Set("Cache-Control", "no-cache")
+
+	if etagsMatch(clientVersion, r2ETag) {
+		w.Header().Set("ETag", r2ETag)
+		w.WriteHeader(http.StatusNotModified) // 304
 		return
 	}
 

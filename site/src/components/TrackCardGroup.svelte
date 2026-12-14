@@ -6,9 +6,13 @@
     items: any[];                                     // array of catalog items
     children?: import('svelte').Snippet<[any]>;        // optional actions snippet
     apiBase: string;
+    /** Phrase to highlight inside expanded abstracts. '' disables it. */
+    highlightPhrase?: string;
+     /** True when the Abstract search toggle is on. Gates the match count. */
+    includeAbstract?: boolean;
   }
 
-  let { items, children, apiBase }: Props = $props();
+  let { items, children, apiBase, highlightPhrase = '', includeAbstract = false }: Props = $props();
 
   // Filter out null entries so we don't blow up on `item.filename`
   const safeItems = $derived(items.filter((item): item is any => item != null));
@@ -28,6 +32,8 @@
       expanded={expandedFilename === item.filename}
       ontoggle={handleToggle}
       {apiBase}
+      {highlightPhrase}
+      {includeAbstract}
     >
       {#if children}
         {@render children(item)}

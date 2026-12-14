@@ -1,15 +1,21 @@
 <!-- src/components/SearchResultsDisplay.svelte -->
 <script lang="ts">
-  //import { sanitizeKeywords } from '../lib/dataUtils.ts';
   import TrackCardGroup from './TrackCardGroup.svelte';
 
   interface Props {
-    tracks: any[];   // still accepts the same prop name and type as before
+    tracks: any[];
     apiBase: string;
+    /**
+     * Phrase to highlight inside expanded abstracts. Optional: this component
+     * is also rendered by RankedSearch.svelte, which has its own input and
+     * never surfaces the query into results — '' means "render plain text".
+     */
+    highlightPhrase?: string;
+    /** True when the Abstract search toggle is on. Gates the match count. */
+    includeAbstract?: boolean;
   }
 
-   let { tracks, apiBase }: Props = $props();
-
+  let { tracks, apiBase, highlightPhrase = '', includeAbstract = false }: Props = $props();
 </script>
 
 <div class="space-y-2">
@@ -21,6 +27,6 @@
     <p class="text-sm text-gray-500 mb-4">
       {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'} found
     </p>
-   <TrackCardGroup items={tracks} {apiBase} />
+    <TrackCardGroup items={tracks} {apiBase} {highlightPhrase} {includeAbstract}/>
   {/if}
 </div>
