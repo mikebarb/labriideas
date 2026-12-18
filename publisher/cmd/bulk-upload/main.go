@@ -10,27 +10,19 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/joho/godotenv"
 
 	"github.com/mikebarb/labriideas-publisher/pkg/abstracts"
-	"github.com/mikebarb/labriideas-publisher/pkg/cache"
+	"github.com/mikebarb/labriideas-publisher/pkg/bulk"
 	"github.com/mikebarb/labriideas-publisher/pkg/catalog"
 	"github.com/mikebarb/labriideas-publisher/pkg/csvio"
 	"github.com/mikebarb/labriideas-publisher/pkg/diff"
@@ -81,8 +73,6 @@ type exclusion struct {
 }
 
 const defaultLogDir = `C:\Users\Barbara\labri_other_files\logs`
-
-var logFile *os.File
 
 func main() {
 	// Load .env BEFORE the flags are declared: flag.String evaluates its
@@ -142,9 +132,7 @@ func main() {
 	}, *root, changed["root"])
 
 	setupLogging(*logDir)
-	if logFile != nil {
-		defer logFile.Close()
-	}
+	defer bulk.CloseLogging()
 
 	log.Printf("CSV:      %s", *csvPath)
 	log.Printf("MP3 dir:  %s", *root)
@@ -865,89 +853,6 @@ func classifyCompanion(
 	}, nil
 }
 
-// uploadCompanionObjects PUTs the two R2 objects for one companion.
-// Idempotent at fixed keys: re-running after a partial failure simply
-// overwrites the object with identical bytes. Both use PutObjectBytes
-// which sets application/gzip, matching catalog.json.gz and
-// abstracts.json.gz exactly.
-func uploadCompanionObjects(ctx context.Context, client *storage.Client, pc *stt.PreparedCompanion) error {
-	if err := client.PutObjectBytes(ctx, pc.STTKey, pc.STTGz); err != nil {
-		return fmt.Errorf("PUT %s: %w", pc.STTKey, err)
-	}
-	if err := client.PutObjectBytes(ctx, pc.SlimKey, pc.SlimGz); err != nil {
-		return fmt.Errorf("PUT %s: %w", pc.SlimKey, err)
-	}
-	return nil
-}
-
-func buildClient() (*storage.Client, *catalog.Store, *abstracts.Store) {
-	cfg, err := awsconfig.LoadDefaultConfig(context.Background(),
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-			os.Getenv("R2_ACCESS_KEY_ID"), os.Getenv("R2_SECRET_ACCESS_KEY"), "")),
-		awsconfig.WithRegion("auto"))
-	if err != nil {
-		log.Fatalf("aws config: %v", err)
-	}
-	s3c := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String("https://" + os.Getenv("R2_ACCOUNT_ID") + ".r2.cloudflarestorage.com")
-	})
-	client := storage.NewClient(s3c, os.Getenv("R2_BUCKET_NAME"))
-	// No onMissing hook on either store: the CLI cannot start a crawl.
-	// It reports ErrCatalogMissing / ErrAbstractsMissing so the operator
-	// can start the server instead.
-	return client,
-		catalog.NewStore(client, cache.NewCatalogCache()),
-		abstracts.NewStore(client, cache.NewCatalogCache())
-}
-
-func loadCatalogIndex(ctx context.Context, store *catalog.Store) (map[string]map[string]string, error) {
-	data, _, err := store.Load(ctx)
-	if err != nil {
-		return nil, err
-	}
-	tracks, ok := data["tracks"].([]interface{})
-	if !ok {
-		return nil, errors.New("catalog has no tracks array")
-	}
-	index := make(map[string]map[string]string, len(tracks))
-	for _, t := range tracks {
-		m, ok := t.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		row := make(map[string]string, len(m))
-		for k, v := range m {
-			row[k] = catalog.NormaliseValue(v)
-		}
-		index[row["filename"]] = row
-	}
-	return index, nil
-}
-
-// checkServerSchema compares this binary's schema checksum against the
-// server's. A mismatch means one side is stale — and a bulk run writing
-// fields the running server would purge is worth catching first.
-func checkServerSchema(apiBase string) {
-	resp, err := http.Get(strings.TrimRight(apiBase, "/") + "/api/schema/catalog")
-	if err != nil {
-		log.Fatalf("schema check: %v (use -skip-schema-check to bypass)", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		log.Fatalf("schema check: server returned %d", resp.StatusCode)
-	}
-	var got struct {
-		Checksum string `json:"checksum"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
-		log.Fatalf("schema check: bad response: %v", err)
-	}
-	if want := schema.Checksum(); got.Checksum != want {
-		log.Fatalf("schema drift: server %s, this binary %s — rebuild one of them "+
-			"(use -skip-schema-check to bypass)", got.Checksum[:12], want[:12])
-	}
-}
-
 // renderChanges is the dry-run rendering. It lives here, not in pkg/diff,
 // because only the caller holds the OLD values needed for "old → new".
 func renderChanges(old map[string]string, rd diff.RecordDiff) string {
@@ -1043,56 +948,30 @@ func uploadNewFile(ctx context.Context, client *storage.Client,
 	return strings.Trim(*head.ETag, `"`), nil
 }
 
-// setupLogging mirrors the old tool's behaviour: one file per run,
-// timestamped, with log.Printf going to both console and file.
-func setupLogging(dir string) {
-	if dir == "" {
-		return
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("warning: log directory unavailable (%v); console only", err)
-		return
-	}
-	path := filepath.Join(dir,
-		fmt.Sprintf("bulk-upload-%s.log", time.Now().Format("20060102-150405")))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		log.Printf("warning: could not open log file (%v); console only", err)
-		return
-	}
-	logFile = f
-	log.SetOutput(io.MultiWriter(os.Stderr, f))
-	fmt.Printf("📝 Logging to: %s\n", path)
+// The remaining helpers live in pkg/bulk so bulk-upload-stt can share
+// them. These one-line wrappers keep every call site in this file
+// unchanged.
+
+func buildClient() (*storage.Client, *catalog.Store, *abstracts.Store) {
+	return bulk.BuildClient()
 }
 
-// say writes to console AND the run log, so the dry-run plan is
-// recoverable from the log file afterwards. Use it for report output;
-// use log.Printf for events that want a timestamp.
-func say(format string, a ...any) {
-	msg := fmt.Sprintf(format, a...)
-	fmt.Print(msg)
-	if logFile != nil {
-		fmt.Fprint(logFile, msg)
-	}
+func loadCatalogIndex(ctx context.Context, store *catalog.Store) (map[string]map[string]string, error) {
+	return bulk.LoadCatalogIndex(ctx, store)
 }
 
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
+func checkServerSchema(apiBase string) { bulk.CheckServerSchema(apiBase) }
+
+func uploadCompanionObjects(ctx context.Context, client *storage.Client, pc *stt.PreparedCompanion) error {
+	return bulk.UploadCompanionObjects(ctx, client, pc)
 }
 
-func firstN(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
-}
+func setupLogging(dir string) { bulk.SetupLogging(dir, "bulk-upload") }
 
-func hashOrDash(s string) string {
-	if s == "" {
-		return "(none)"
-	}
-	return firstN(s, 8)
-}
+func say(format string, a ...any) { bulk.Say(format, a...) }
+
+func envOr(key, def string) string { return bulk.EnvOr(key, def) }
+
+func firstN(s string, n int) string { return bulk.FirstN(s, n) }
+
+func hashOrDash(s string) string { return bulk.HashOrDash(s) }
