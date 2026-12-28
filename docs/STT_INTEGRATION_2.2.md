@@ -18,6 +18,7 @@
 ## 0. Change Log
 
 ### 2.2 rev 0 → 2.2 rev A
+Version → 2.2 (final, rev B), Supersedes gains v2.2 rev A (2026-12-12)
 
 Adds the abstract match-count indicator, the search-input debounce, and the two-layer pool-derivation optimisation — plus the measurement methodology needed to verify them, which is recorded because it is not obvious and cost real time to establish.
 
@@ -26,9 +27,9 @@ Adds the abstract match-count indicator, the search-input debounce, and the two-
 | §1 | Executive summary extended with the performance work and its measured outcome |
 | §2 | Architecture diagram gains `debounce.ts` and the pool-gating path |
 | §11.8 | Phrase highlighting retained; match count cross-referenced |
-| §11.15 | **New** — search-input debounce, the URL/dispatch split, and the pass-through semantics of `QUERY_DEBOUNCE_MS = 0` |
-| §11.16 | **New** — pool derivation cost, lazy gating (L1), pool debounce (L2), and the measured effect |
-| §11.17 | **New** — abstract match-count indicator: placement, gating rule, and accessible name |
+| §11.14 | **New** — search-input debounce, the URL/dispatch split, and the pass-through semantics of `QUERY_DEBOUNCE_MS = 0` |
+| §11.15 | **New** — pool derivation cost, lazy gating (L1), pool debounce (L2), and the measured effect |
+| §11.16 | **New** — abstract match-count indicator: placement, gating rule, and accessible name |
 | §12.10 | **New** — measurement methodology: dev vs minified build, Bottom-up grouping, activity categories vs function names, extension contamination |
 | §12.11 | **New** — match-count accessibility record |
 | §12.12 | **New** — pool-gating verification record |
@@ -36,7 +37,22 @@ Adds the abstract match-count indicator, the search-input debounce, and the two-
 | §15 | Added R26–R28 |
 | §16.8 | **New** — how to profile search without being misled by the toolchain |
 | §17.3 | Virtualisation and capped initial render recorded as live candidates with trigger conditions |
-| §19.6 | **New** — performance decisions consolidated |
+| §19.1–19.3 | **New** — performance decisions consolidated |
+
+### 2.2 rev A → 2.2 rev B
+
+Adds the catalogue-driven STT bulk publication tool and the shared
+bulk-helper package it required.
+
+| Section | Change |
+|---|---|
+| §2 | Architecture diagram gains `cmd/bulk-upload-stt` and `pkg/bulk` |
+| §8 | Shared helpers noted as extracted to `pkg/bulk` |
+| §8.6 | **New** — `cmd/bulk-upload-stt`: inputs, classification, reviewed guard, exit codes |
+| §12.3 | CLI verification record extended with the new tool |
+| §14 | Added D40–D41 |
+| §16.9 | **New** — runbook entry for catalogue-driven STT publication |
+| §19.7 | **New** — bulk STT decisions consolidated |
 
 ### 2.1 → 2.2 rev 0
 
@@ -80,17 +96,19 @@ A recurring theme: several latent defects in the *pre-existing* publisher were f
                             canonical pack = the only authority
                                             │
                     ┌───────────────────────▼──────────────────────┐
-                    │            PUBLISHER (Go)                     │
+                    │            PUBLISHER (Go)                    │
                     │                                              │
-                    │  pkg/stt        validate · hash · project      │
-                    │  pkg/schema     three-tier catalogue schema   │
+                    │  pkg/stt        validate · hash · project    │
+                    │  pkg/schema     three-tier catalogue schema  │
                     │  pkg/catalog    companion patches · guards   │
-                    │  pkg/abstracts  published abstract index      │
+                    │  pkg/abstracts  published abstract index     │
                     │  pkg/storage    R2 access, gzip I/O          │
+                    │  pkg/bulk       shared bulk-tool helpers     │
                     │  pkg/client     API client, crawl polling    │
-                    │  cmd/bulk-upload   companion discovery        │
-                    │  cmd/bulk-delete   companion verification    │
-                    │  cmd/stt-preview   local preview tool        │
+                    │  cmd/bulk-upload     companion discovery     │
+                    │  cmd/bulk-upload-stt catalogue-driven STT    │
+                    │  cmd/bulk-delete     companion verification  │
+                    │  cmd/stt-preview     local preview tool      │
                     │  main.go        API + ETag normalisation     │
                     └───────────┬───────────────────┬──────────────┘
                                 │                   │
@@ -485,6 +503,13 @@ The consequences are deliberate:
 ---
 
 ## 8. CLI Tooling
+The three bulk tools (`bulk-upload`, `bulk-upload-stt`, `bulk-delete`)
+share their R2 wiring, catalogue loader, schema check, companion
+publisher, and run-log plumbing through `pkg/bulk`. The helpers were
+extracted from `bulk-upload` when the STT tool was added, so there is
+one implementation of each contract rather than a copy per command.
+`bulk-upload` calls them through one-line wrappers and its behaviour is
+unchanged.
 
 ### 8.1 `cmd/stt-preview`
 
@@ -606,6 +631,121 @@ The script:
 
 **Lesson learned (Windows/PowerShell):** the first draft used Unicode em-dashes and smart quotes. PowerShell 5.1 reads a UTF-8-without-BOM file as Windows-1252, which corrupted the quote characters and broke parsing with a misleading error (`The term 's' is not recognized`). The fix was to make the script **pure ASCII** and save it as **UTF-8 with BOM**.
 
+### 8.6 `cmd/bulk-upload-stt` — catalogue-driven STT publication
+
+`bulk-upload` takes a CSV as the authority on what may be published.
+`bulk-upload-stt` takes the **catalogue** instead: the candidate set is
+every `*.stt.json` in `-stt-dir` whose target `<stem>.mp3` the
+catalogue already knows. It exists for the workflow where transcripts
+are produced in bulk for an existing library and no spreadsheet lists
+them.
+
+**Abstract-less packs.** A pack whose `summary` is absent, or whose
+abstract is empty, publishes the slim object with an empty
+`abstract-hash`, clears any stale abstract-index entry for the track,
+and records `stt-reviewed: "false"` — a missing review flag is never
+read as reviewed. The transcript is readable in the app and the badge
+shows the transcript-only icon. First confirmed against live data with
+`bulk-upload-stt`.
+
+**Inputs:**
+
+| Flag | Env | Meaning |
+|---|---|---|
+| `-stt-dir` | `STT_DIR` | **Required.** Directory holding canonical `*.stt.json` packs |
+| `-apply` | — | Perform writes; default is dry run |
+| `-yes` | — | Skip the confirmation prompt with `-apply` |
+| `-force-reviewed` | — | Also replace packs whose published copy is marked reviewed |
+| `-limit N` | — | Process at most N candidates (0 = all) |
+| `-api`, `-skip-schema-check` | — | Server base URL for the schema checksum check |
+| `-log-dir` | `BULK_LOG_DIR` | Run-log directory; `''` disables logging |
+
+**No crawl.** The tool reads and writes R2 directly and never calls the
+API, matching `bulk-upload`: the CLI cannot start a crawl, and
+regeneration is left to the server.
+
+**Classification.** The catalogue lookup runs **before** validation, so
+a pack for an unknown lecture is reported cheaply and a malformed pack
+for a known lecture is reported as `REJECTED` rather than silently
+comparing an unusable hash.
+
+| Class | Condition | Action |
+|---|---|---|
+| `NEW` | Catalogue `stt-hash` empty | Upload |
+| `UPDATE` | Catalogue `stt-hash` differs | Upload |
+| `SKIP` | Equal hashes | None |
+| `REVIEWED` | Differs **and** published `stt-reviewed == "true"` **and** no `-force-reviewed` | None |
+| `NOT IN CATALOGUE` | No catalogue entry for `<stem>.mp3` | None — report only |
+| `REJECTED` | Validation failure (schema, stem mismatch, audio-hash mismatch, malformed pack) | None |
+
+**"Different", not "newer".** No timestamp is consulted. The pack's
+`updated_utc` and R2's `LastModified` are two unrelated clocks: copying
+the directory makes every pack look newer and would re-upload the whole
+set. The `stt-hash` inequality is exact, clock-independent, and already
+the skip rule of the CSV tool. One consequence follows from `stt-hash`'s
+exact-identity semantics (R13): a re-run of the STT tool that changes
+only `updated_utc` is classified `UPDATE`, because the bytes genuinely
+differ.
+
+**The reviewed guard.** A published transcript marked `stt-reviewed`
+represents a human's sign-off. Replacing it from disk would silently
+clear that state, so a differing pack over a reviewed copy is skipped by
+default and reported with the override named: *use `-force-reviewed` to
+replace*.
+
+**Apply order per track**, mirroring `bulk-upload`:
+
+1. PUT `<stem>.stt.json.gz` and `<stem>.slim.json.gz`.
+2. Write the four companion fields to the MP3's R2 metadata.
+3. Collect the catalogue patch and the abstract upsert/remove.
+
+Then **one** catalogue write and **one** abstract-index write for the
+whole run. The tool never creates a track, uploads an MP3, modifies human
+metadata, or deletes a transcript. A failure after step 1 leaves
+companion objects at fixed keys that a re-run overwrites idempotently —
+the same policy as the CSV tool.
+
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| 0 | Clean |
+| 1 | Completed, but some packs were `REJECTED` or `REVIEWED` (data problems) |
+| 2 | Completed, but some failed at runtime |
+| 3 | Both |
+
+`NOT IN CATALOGUE` does **not** affect the exit code: an unknown
+lecture is a reportable fact, not a data error.
+
+**Unit tests** (`cmd/bulk-upload-stt/main_test.go`) cover the pure
+classification functions — `deriveTrackName`, `decideOutcome`,
+`nearMissCatalogueName`, `classifyPack` (unknown and case-mismatch
+paths), and `exitCode` — without constructing a valid pack or touching
+R2.
+
+**Plan output:**
+
+```
+STT dir:  C:\Users\Barbara\labri_audio_files\stt\finalised
+Catalogue: 2036 tracks, 6 with a published transcript
+STT dir contains 111 .stt.json file(s)
+
+  ___850  UPDATE   __I Delight To Do Thy Will__ - Francis Schaeffer___850.mp3
+             stt   da3a3a63 → 9f21c4de
+             slim  6aaa9b89 → 5b3e0f11
+  ___1897 NEW      __The Fellowship of The Ring__ ... - Denis & Margie Haack___1897.mp3
+             stt   3bee19fd   slim  f57000b6   abstract 139612b9
+  ___13   NOT IN CATALOGUE   (no "…___13.mp3" in the catalogue)
+
+=== STT DIFFING RESULTS ===
+🟢 NEW:                  2
+🟡 CHANGED:              1
+⚪ UNCHANGED:            84
+🔒 REVIEWED (skipped):   1
+🔵 NOT IN CATALOGUE:     3
+❌ REJECTED:             1
+```
+
 ---
 
 ## 9. Defects Found and Fixed During Implementation
@@ -713,6 +853,14 @@ The editor shows a dedicated **Transcript** panel:
 ```
 ⚠️ "...stt.json" is identical to the transcript already published for "...mp3" (unchanged) — nothing to upload.
 ```
+**Abstract-less transcript.** When `abstract-hash` is empty the panel
+shows `Abstract: none` and `Review: Unreviewed` — the empty hash renders
+as "none" rather than blank, and `stt-reviewed: "false"` renders as
+"Unreviewed", so a transcript without an abstract is visibly distinct
+from a track with no transcript at all (whose companion rows are blank).
+Verified against live data: the transcript remains readable in the app
+and the badge shows the transcript-only (`ScrollText`) icon.
+
 
 ### 10.2 Live catalogue refresh after an admin write
 
@@ -1175,6 +1323,15 @@ Real packs uploaded individually and via bulk upload, with hashes verified again
 - **Companion deletion verified independently:** after deleting a lecture whose catalogue entry advertised a companion, `/api/transcript` returned **404** (proving the R2 object was genuinely absent, not merely dereferenced) and the abstract index fell from 5 entries to 4.
 - Negative path: a deliberately broken pack was reported as a companion problem while the row itself still processed, with exit code 1.
 
+**Catalogue-driven STT publication.** A dry run against the real pack
+directory (111 packs) classified the six previously published lectures
+`UNCHANGED`, confirming the `stt-hash` comparison agrees with what the
+earlier tools wrote, and the remainder `NEW`. `-apply` published the
+companions with one catalogue write and one abstract-index write. A
+second dry run settled to all `UNCHANGED` with exit 0 — the round trip
+from written hashes to the comparison that reads them back.
+
+
 ### 12.4 Admin UI
 
 | Test | Result |
@@ -1495,6 +1652,9 @@ Deploy the **Go API first**, then Pages. The server normalizes both sides, so it
 | D37 | Only the text query is debounced; every discrete filter control publishes immediately | A click is a deliberate action; an unexplained 300 ms lag reads as a broken control, not as throttling |
 | D38 | The URL is written synchronously on every keystroke; only the dispatch is debounced | The URL is cheap and is the durable record of the query; the dispatch is expensive and disposable. A soft navigation unmounts the component and cancels a pending dispatch, so a synchronous URL write is what preserves the query across navigation |
 | D39 | Option-list derivation is gated on the popover's open state, and the pool query trails the query by its own debounce | Deriving three pools per keystroke refreshed lists the user may not be looking at, at ~2,036 haystack constructions each. Gating is safe because `FilterPopover` renders its option list only while open, so an empty array is unobservable |
+| D40 | The catalogue, not a CSV, is the authority for bulk STT publication | The workflow "transcripts produced for an existing library" has no natural spreadsheet; the catalogue already answers "which lectures exist" and "what transcript is published", so a second list would be a second source of truth |
+| D41 | A differing pack over a `stt-reviewed` transcript skips by default; `-force-reviewed` is the explicit override | Review state represents a human sign-off; replacing it from disk would silently clear it. The guard is opt-out rather than opt-in because the safe default is the one that requires a decision |
+
 
 ---
 
@@ -1693,6 +1853,45 @@ console.log('nodes:', document.querySelectorAll('*').length);
 | `/search/search3/?q=psalm` | ~540 |
 | `/search/search3/` | ~18,863 |
 
+### 16.9 Publishing transcripts in bulk from a directory
+
+Use `bulk-upload-stt` when the transcripts exist for lectures already in
+the catalogue and no CSV lists them. The catalogue decides what may be
+published; the directory decides what is offered.
+
+```powershell
+cd C:\Users\Barbara\docker\labriideas\publisher
+
+# R2 credentials are not inherited from .env by the shell
+Get-Content .env | ForEach-Object {
+  if ($_ -match '^([A-Z0-9_]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] }
+}
+
+# 1. Dry run — the default; nothing is written
+go run ./cmd/bulk-upload-stt -stt-dir "C:\Users\Barbara\labri_audio_files\stt\finalised"
+
+# 2. Apply — publishes NEW and UPDATE packs
+go run ./cmd/bulk-upload-stt -stt-dir "C:\Users\Barbara\labri_audio_files\stt\finalised" -apply -yes
+
+# 3. Re-run the dry run: must settle to UNCHANGED, exit 0
+```
+
+**Reading the plan:**
+
+| Line | Meaning | Action |
+|---|---|---|
+| `NEW` / `UPDATE` | Will be published | None |
+| `UNCHANGED` | Disk hash equals the published hash | None |
+| `NOT IN CATALOGUE` | No `<stem>.mp3` in the catalogue | Usually a stale catalogue — start the server to rebuild, then re-run. If the reason says *case mismatch*, rename the pack |
+| `REVIEWED` | Published copy is reviewed and differs | Confirm the replacement is intended, then add `-force-reviewed` |
+| `REJECTED` | Validation failure | Fix the pack; the reason names the failing gate |
+
+**Exit codes:** `0` clean · `1` data problems (`REJECTED`/`REVIEWED`) · `2` runtime failures · `3` both.
+
+**The second dry run is the confirmation.** A clean apply leaves every
+published pack `UNCHANGED`. Anything still `NEW` or `UPDATE` after an
+apply means the write did not land — check the log for `FAILED`.
+
 ---
 
 ## 17. Deferred Work
@@ -1812,3 +2011,16 @@ For reference, the decisions introduced in rev A, gathered in one place.
 | A count of zero renders nothing | There is no visual difference between "no abstract" and "no match" |
 | Counts above 9 render as `9+` | The circle never grows enough to crowd the Play button |
 | The numeral carries `aria-hidden` | The count is already in the link's accessible name; it must not be announced twice |
+
+
+### 19.4 Catalogue-driven STT publication
+
+| Decision | Outcome |
+|---|---|
+| The catalogue decides what may be published; the directory decides what is offered | No spreadsheet is needed for the "existing library" workflow, and there is no second list of lectures to keep in sync |
+| "Newer" is defined as "different", via `stt-hash` | Clock-independent and exact; copying the directory cannot trigger a mass re-upload |
+| Catalogue lookup before validation | Unknown lectures cost one map lookup, not a full pack parse |
+| Exact-case filename matching, with a near-miss hint | NTFS resolves case silently, so the operator is told which catalogue name was actually held |
+| Reviewed packs skip by default | A human sign-off is not overwritten without an explicit decision |
+| One catalogue write and one abstract-index write per run | Same batched-write discipline as `bulk-upload` |
+| `NOT IN CATALOGUE` is report-only, not an exit-code failure | An unknown lecture is a fact to report, not a data error |

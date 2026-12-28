@@ -221,16 +221,7 @@
             {/if}
           </button>
 
-          {#if $isAdminStore}
-            <button
-              onclick={handleEdit}
-              class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition"
-              aria-label="Edit track"
-            >
-              <Pencil size={16} />
-            </button>
-
-            <button
+           <button
               onclick={handleDownload}
               disabled={isDownloading}
               class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition
@@ -242,6 +233,15 @@
               {:else}
                 <Download size={16} />
               {/if}
+            </button>
+
+          {#if $isAdminStore}
+            <button
+              onclick={handleEdit}
+              class="bg-gray-100 hover:bg-gray-200 text-gray-700 p-2 rounded-lg transition"
+              aria-label="Edit track"
+            >
+              <Pencil size={16} />
             </button>
           {/if}
 

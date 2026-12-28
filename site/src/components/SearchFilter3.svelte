@@ -42,6 +42,26 @@
    */
   const NO_OPTIONS: { value: string; isStale: boolean }[] = [];
 
+  /**
+   * Stable partition: selected options first, then the rest — each
+   * group keeping its existing relative order. Selected items are
+   * matched by exact value, the same comparison the toggle handlers
+   * use, so the checkbox state and the grouping can never disagree.
+   *
+   * With nothing selected, returns the input array unchanged (same
+   * identity) so the closed-popover NO_OPTIONS stability is preserved.
+   */
+  function selectedFirst(
+    options: { value: string; isStale: boolean }[],
+    selected: string[]
+  ): { value: string; isStale: boolean }[] {
+    if (selected.length === 0) return options;
+    const sel = new Set(selected);
+    const chosen = options.filter(o => sel.has(o.value));
+    const rest = options.filter(o => !sel.has(o.value));
+    return [...chosen, ...rest];
+  }
+
   // ─── Pool derivation cost ───
   //
   // getNarrowedPool() runs _applyConstraints over the WHOLE catalogue, and
@@ -107,24 +127,33 @@
   // We don't need to hold the raw pools in the top-level scope.
    let speakerOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
     if (openPopover !== 'speakers') return NO_OPTIONS;
-    return mergeOptions(
-      getNarrowedPool(allTracks, poolParams, 'speakers'),
+    return selectedFirst(
+      mergeOptions(
+        getNarrowedPool(allTracks, poolParams, 'speakers'),
+        selectedSpeakers
+      ),
       selectedSpeakers
     );
   });
 
   let categoryOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
     if (openPopover !== 'categories') return NO_OPTIONS;
-    return mergeOptions(
-      getNarrowedPool(allTracks, poolParams, 'categories'),
+    return selectedFirst(
+      mergeOptions(
+        getNarrowedPool(allTracks, poolParams, 'categories'),
+        selectedCategories
+      ),
       selectedCategories
     );
   });
 
   let keywordOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
     if (openPopover !== 'keywords') return NO_OPTIONS;
-    return mergeOptions(
-      getNarrowedPool(allTracks, poolParams, 'keywords'),
+    return selectedFirst(
+      mergeOptions(
+        getNarrowedPool(allTracks, poolParams, 'keywords'),
+        selectedKeywords
+      ),
       selectedKeywords
     );
   });
