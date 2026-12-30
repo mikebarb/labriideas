@@ -16,6 +16,9 @@
      * common case where no popover is on screen.
      *
      * One-way: the parent is told, never controls. `open` remains internal.
+     *
+     * Fires on EVERY close path (click-outside, focus-out, trigger toggle)
+     * because all three route through setOpen().
      */
     onOpenChange?: (isOpen: boolean) => void;
   }
@@ -45,13 +48,55 @@
     })
   );
 
+  // ─── FILTERED LIST (CHANGED: selected items survive the filter) ───
+  //
+  // Previously this was a plain substring filter, which had a usability
+  // bug: a SELECTED item that didn't contain the typed characters
+  // vanished from the list while remaining active in the search — an
+  // active filter with no visible representation.
+  //
+  // Now, when filterText is non-empty the displayed list is:
+  //   1. ALL selected items, regardless of whether they match the
+  //      filter text — at the top, in the list's current order.
+  //   2. Non-selected items that match the filter text, in current order.
+  //
+  // A selected item that DOES match appears once (the two blocks are a
+  // disjoint partition — no duplicates). Deselecting a ghosted item
+  // drops it into block 2, where it disappears if it doesn't match —
+  // correct feedback.
+  //
+  // The invariant this maintains, shared with SearchFilter3's
+  // selected-first ordering: "whatever narrower view you are looking
+  // at, selected items are always visible and always at top."
+  //
+  // The same filter runs whether the parent passes a live derived list
+  // or a frozen snapshot (see SearchFilter3's open-snapshot design) —
+  // it operates purely on what it is given, order-preserving either way.
   let filteredOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return displayOptions;
-    return displayOptions.filter(opt => opt.value.toLowerCase().includes(q));
+
+    // Exact membership tests, same comparison the checkbox tick uses,
+    // so the tick state and the grouping can never disagree.
+    const sel = new Set(selected);
+    const chosen = displayOptions.filter(o => sel.has(o.value));
+    const rest = displayOptions.filter(
+      o => !sel.has(o.value) && o.value.toLowerCase().includes(q)
+    );
+    return [...chosen, ...rest];
   });
 
+  // ─── EMPTY STATE NOTE ─────────────────────────────────────────────
+  // The template's "No matches found" test (filteredOptions.length === 0)
+  // needs no change: under the rule above, the list is empty only when
+  // there are NO selected items AND no matches — exactly the situation
+  // the message describes. A filter matching nothing but with selections
+  // present shows the selected block instead, which is correct.
+
   let searchInput: HTMLInputElement | undefined = $state();
+
+  // Ref to the component's root element, for the focus-out test below.
+  let rootEl: HTMLDivElement;
 
   function handleToggle(val: string) {
     onToggle(val);
@@ -60,13 +105,15 @@
   /**
    * The only place `open` is written.
    *
-   * There are two mutation sites — the trigger click and the click-outside
-   * handler — and routing both through here means a future third site cannot
-   * silently skip the notification.
+   * There are now THREE mutation sites — the trigger click, the
+   * click-outside handler, and the focus-out handler — and routing all
+   * through here means a future fourth site cannot silently skip the
+   * notification.
    *
-   * The `open === next` guard matters: click-outside fires on every document
-   * click, including while already closed, and notifying on those would make
-   * the parent recompute state pointlessly.
+   * The `open === next` guard matters: click-outside and focus-out fire
+   * on overlapping interactions (e.g. a click on a non-focusable area
+   * fires both), and notifying on those would make the parent recompute
+   * state pointlessly.
    */
   function setOpen(next: boolean) {
     if (open === next) return;
@@ -97,6 +144,35 @@
     };
   }
 
+  /**
+   * NEW: close when FOCUS leaves the widget entirely.
+   *
+   * Purpose: make the keyboard path match the mouse path. Clicking into
+   * the main search box closes this popover (click-outside); previously
+   * TABbing into it did not, so a query could change while the popover
+   * was open — a state the parent's option machinery had to handle
+   * specially. With this handler, focus moving to the main search box
+   * closes the popover exactly as a click does, so the parent's rule
+   * becomes unconditional: the option list cannot go stale from query
+   * changes, because the query can never change while a popover is open.
+   *
+   * Mechanics:
+   *  - `relatedTarget` is where focus is GOING. Tabbing between rows
+   *    inside the panel keeps it inside rootEl → the popover stays open.
+   *  - Tabbing to the main search box, the Abstract button, another
+   *    trigger, or the address bar lands outside → close.
+   *  - A click on a non-focusable area fires focusout with a null
+   *    relatedTarget → close. That duplicates the click-outside handler,
+   *    harmlessly: the open === next guard absorbs it.
+   *  - Like handleClickOutside, this goes through setOpen(), so
+   *    onOpenChange fires and the parent clears any open-state data.
+   */
+  function handleFocusOut(event: FocusEvent) {
+    const next = event.relatedTarget as Node | null;
+    if (next && rootEl.contains(next)) return;
+    setOpen(false);
+  }
+
   $effect(() => {
     if (open) {
       Promise.resolve().then(() => {
@@ -107,7 +183,10 @@
   });
 </script>
 
-<div class="relative" use:handleClickOutside>
+<!-- CHANGED: onfocusout added to the root element (see handleFocusOut).
+     bind:this gives the handler its own reference, separate from the
+     use: action's node parameter, so the two mechanisms stay independent. -->
+<div class="relative" use:handleClickOutside onfocusout={handleFocusOut} bind:this={rootEl}>
   <button
   type="button"
   onclick={() => setOpen(!open)}

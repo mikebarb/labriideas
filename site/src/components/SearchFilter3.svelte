@@ -18,7 +18,7 @@
   // Whether the published abstract participates in matching.
   // Persisted in the URL as `abs=1` so a shared search link reproduces
   // the same result set.
-  let includeAbstract: boolean = $state(false);
+  let includeAbstract: boolean = $state(true);
 
   // ─── Lazy pool gating ───
   //
@@ -32,19 +32,61 @@
   // its option list inside `{#if open}`, and its trigger button derives only
   // from `selected` and `label` — so an options array of [] while closed is
   // not observable anywhere.
-  //
-  // Only one popover can be open at a time; the parent enforces it.
   let openPopover: 'speakers' | 'categories' | 'keywords' | null = $state(null);
-
   /**
    * Shared empty result. A stable identity avoids handing FilterPopover a new
    * array on every recomputation of a closed pool.
    */
   const NO_OPTIONS: { value: string; isStale: boolean }[] = [];
 
+  // ─── OPEN-SNAPSHOT DESIGN (NEW) ───────────────────────────────────
+  //
+  // THE INVARIANT: while a popover is open, its option list is FROZEN.
+  // Selecting or deselecting items does NOT reorder or rebuild the list;
+  // the checkbox tick updates in place. The list is rebuilt only when
+  // the popover OPENS — which is when the user wants to see the
+  // selected-first ordering anyway.
+  //
+  // Why this is sound: getNarrowedPool() zeroes out the dimension's own
+  // selection before constraining, so toggling a speaker cannot change
+  // the speaker pool — the per-toggle rebuild was pure waste. And since
+  // only one popover can be open at a time (openPopover enforces it) and
+  // focus-out now closes a popover when the main search box gains focus
+  // (FilterPopover handleFocusOut), the query can NEVER change while a
+  // popover is open. One build moment, no staleness while open.
+  //
+  // Only ONE popover is open at any time, so ONE snapshot suffices.
+  let snapshot: { value: string; isStale: boolean }[] | null = $state(null);
+
+  /**
+   * Builds the frozen option list for a dimension: narrowed pool →
+   * merge selected (marks isStale) → selected-first reorder.
+   *
+   * This is the ONLY place the option list is computed. It runs on
+   * popover-open and is deliberately NOT re-run on selection toggles.
+   */
+  function buildSnapshot(dimension: 'speakers' | 'categories' | 'keywords'): void {
+    snapshot = selectedFirst(
+      mergeOptions(
+        getNarrowedPool(allTracks, poolParams, dimension),
+        selectedOf(dimension)
+      ),
+      selectedOf(dimension)
+    );
+  }
+
+  /** The selected array for a dimension (shared by build/merge calls). */
+  function selectedOf(dimension: 'speakers' | 'categories' | 'keywords'): string[] {
+    return dimension === 'speakers' ? selectedSpeakers
+         : dimension === 'categories' ? selectedCategories
+         : selectedKeywords;
+  }
+
   /**
    * Stable partition: selected options first, then the rest — each
-   * group keeping its existing relative order. Selected items are
+   * group keeping its existing relative order. (Unchanged from the
+   * first iteration; now applied only at snapshot build time rather
+   * than on every toggle.) Selected items are
    * matched by exact value, the same comparison the toggle handlers
    * use, so the checkbox state and the grouping can never disagree.
    *
@@ -61,7 +103,14 @@
     const rest = options.filter(o => !sel.has(o.value));
     return [...chosen, ...rest];
   }
-
+  // ─── Query→pool sync ───
+  //
+  // The keyboard path that could previously change poolQuery while a
+  // popover was open no longer exists (focus-out closes the popover —
+  // FilterPopover.handleFocusOut). The flush on OPEN is therefore the
+  // only moment a pending query lands before a list is built, and it is
+  // handled in handlePopoverOpenChange.
+  
   // ─── Pool derivation cost ───
   //
   // getNarrowedPool() runs _applyConstraints over the WHOLE catalogue, and
@@ -123,40 +172,23 @@
     };
   });
 
-  // V3 Display Logic: Build the { value, isStale }[] lists inline
-  // We don't need to hold the raw pools in the top-level scope.
-   let speakerOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
-    if (openPopover !== 'speakers') return NO_OPTIONS;
-    return selectedFirst(
-      mergeOptions(
-        getNarrowedPool(allTracks, poolParams, 'speakers'),
-        selectedSpeakers
-      ),
-      selectedSpeakers
-    );
-  });
+  // ─── Option lists (SIMPLIFIED) ────────────────────────────────────
+  // Previously each was a $derived.by chain: gate on openPopover →
+  // getNarrowedPool → mergeOptions → selectedFirst, recomputed on every
+  // toggle. Now: the open dimension shows the FROZEN snapshot; closed
+  // ones show the stable NO_OPTIONS. All computation happens in
+  // buildSnapshot(), exactly once per open.
+  let speakerOptions: { value: string; isStale: boolean }[] = $derived(
+    openPopover === 'speakers' && snapshot ? snapshot : NO_OPTIONS
+  );
 
-  let categoryOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
-    if (openPopover !== 'categories') return NO_OPTIONS;
-    return selectedFirst(
-      mergeOptions(
-        getNarrowedPool(allTracks, poolParams, 'categories'),
-        selectedCategories
-      ),
-      selectedCategories
-    );
-  });
+  let categoryOptions: { value: string; isStale: boolean }[] = $derived(
+    openPopover === 'categories' && snapshot ? snapshot : NO_OPTIONS
+  );
 
-  let keywordOptions: { value: string; isStale: boolean }[] = $derived.by(() => {
-    if (openPopover !== 'keywords') return NO_OPTIONS;
-    return selectedFirst(
-      mergeOptions(
-        getNarrowedPool(allTracks, poolParams, 'keywords'),
-        selectedKeywords
-      ),
-      selectedKeywords
-    );
-  });
+  let keywordOptions: { value: string; isStale: boolean }[] = $derived(
+    openPopover === 'keywords' && snapshot ? snapshot : NO_OPTIONS
+  );
 
   async function loadCatalog() {
     try {
@@ -304,25 +336,34 @@
   /**
    * Called by each FilterPopover when it opens or closes.
    *
-   * On open, flushes any pending pool sync first: the mouse path closes a
-   * popover the moment you click outside it, so the only way a popover can be
-   * open while the query changes is keyboard navigation (Tab from the
-   * popover's filter input into the main search box). Without the flush, that
-   * case renders a momentarily stale option list, then widens it 400 ms later.
+   * ON OPEN: the ONLY build moment. Order matters and is the reverse of
+   * the previous implementation: openPopover is set FIRST, then the
+   * pending pool sync is flushed, so the flush callback sees the correct
+   * open dimension and poolParams reflect any pending query before the
+   * snapshot is built. Then build once. (Previously flush ran first,
+   * which would have built for the wrong dimension under the snapshot
+   * design.)
    *
-   * The `else if` guard matters on close: opening one popover fires the
-   * previous one's click-outside handler on the same document click, so a
-   * bare `openPopover = null` could null the incoming popover's state.
+   * ON CLOSE: clear the snapshot — the closed popover shows nothing
+   * regardless (its {#if open} gate), so this only frees the list and
+   * guarantees the NEXT open rebuilds from current state.
+   *
+   * The `else if` guard still matters: opening one popover fires the
+   * previous one's click-outside AND focus-out handlers on the same
+   * interaction, so a bare `openPopover = null` could null the incoming
+   * popover's state.
    */
   function handlePopoverOpenChange(
     dimension: 'speakers' | 'categories' | 'keywords',
     isOpen: boolean
   ): void {
     if (isOpen) {
-      debouncedPoolSync.flush();
-      openPopover = dimension;
+      openPopover = dimension;      // FIRST: which dimension is open
+      debouncedPoolSync.flush();    // THEN: land any pending query
+      buildSnapshot(dimension);     // LAST: freeze the list
     } else if (openPopover === dimension) {
       openPopover = null;
+      snapshot = null;
     }
   }
 
